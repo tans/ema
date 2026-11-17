@@ -9,6 +9,80 @@ import "daisyui/components/badge.css";
 import "./mail-history.css";
 import AgentReply from "./AgentReply";
 import ReactMarkdown from "react-markdown";
+import remarkBreaks from "remark-breaks";
+
+const htmlToMarkdown = (html: string): string => {
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.body.querySelectorAll("script,style,noscript,svg,iframe,link").forEach(el => el.remove());
+  const md: string[] = [];
+  const BLOCK = new Set([
+    "P", "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "UL", "OL",
+    "BLOCKQUOTE", "PRE", "TABLE", "TR", "FIGCAPTION", "FIGURE", "ADDRESS", "FORM",
+    "H1", "H2", "H3", "H4", "H5", "H6", "HR"
+  ]);
+  const walk = (node: Node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        md.push(child.textContent ?? "");
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = child as HTMLElement;
+      const tag = el.tagName.toLowerCase();
+      if (tag === "br") { md.push("  \n"); continue; }
+      if (tag === "a") {
+        const href = el.getAttribute("href");
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(text ? (href && !/^(javascript|#)/i.test(href) ? `[${text}](${href})` : text) : "");
+        continue;
+      }
+      if (tag === "img") {
+        const src = el.getAttribute("src"); const alt = el.getAttribute("alt") ?? "";
+        md.push(`![${alt}](${src ?? ""})`); continue;
+      }
+      if (/^h[1-6]$/.test(tag)) {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`\n\n${"#".repeat(Number(tag[1]))} ${text}\n\n`); continue;
+      }
+      if (tag === "li") {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`\n- ${text}`); continue;
+      }
+      if (tag === "pre") {
+        md.push("\n\n```\n" + (el.textContent ?? "").trim() + "\n```\n\n"); continue;
+      }
+      if (tag === "code") {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`\`${text}\``); continue;
+      }
+      if (tag === "blockquote") {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`\n\n> ${text.split("\n").join("\n> ")}\n\n`); continue;
+      }
+      if (tag === "hr") { md.push("\n\n---\n\n"); continue; }
+      if (tag === "strong" || tag === "b") {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`**${text}**`); continue;
+      }
+      if (tag === "em" || tag === "i") {
+        const start = md.length; walk(el);
+        const text = md.splice(start).join("").trim();
+        md.push(`*${text}*`); continue;
+      }
+      if (tag === "table") { md.push("\n\n"); walk(el); md.push("\n\n"); continue; }
+      if (BLOCK.has(el.tagName)) { md.push("\n\n"); walk(el); md.push("\n\n"); }
+      else walk(el);
+    }
+  };
+  walk(doc.body);
+  return md.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+};
 
 type MailRecord = {
   id: string; message_id: string; direction: "in" | "out";
@@ -33,8 +107,8 @@ const copy = {
     }, legacyKind: "历史邮件",
     notes: {
       local_reply: "从 EMA 内提交的会话指令；回执和结果通过邮件返回。",
-      html: "此邮件仅有 HTML 正文，下方显示源文本。", truncated: "正文超过 20 万字符，已截断。",
-      html_truncated: "此邮件仅有 HTML 正文，源文本超过 20 万字符，已截断。",
+      html: "此邮件为 HTML 格式，已转为可读文本。", truncated: "正文超过 20 万字符，已截断。",
+      html_truncated: "此邮件为 HTML 格式，已转为可读文本（源文本超过 20 万字符，已截断）。",
       too_large: "邮件超过 16 MiB，仅保存邮件头信息。", unreadable: "邮件正文无法解析。",
       unavailable: "服务器没有返回邮件内容。", legacy: "升级前只记录了邮件 ID；正文及主题无法从此记录还原。"
     }
@@ -53,8 +127,8 @@ const copy = {
     }, legacyKind: "Legacy",
     notes: {
       local_reply: "Conversation instruction submitted in EMA. Acknowledgment and results arrive by email.",
-      html: "This message only has HTML; its source is shown below.", truncated: "The body exceeded 200,000 characters and was truncated.",
-      html_truncated: "This HTML source exceeded 200,000 characters and was truncated.",
+      html: "This message is HTML and was converted to readable text.", truncated: "The body exceeded 200,000 characters and was truncated.",
+      html_truncated: "This message is HTML and was converted to readable text (source exceeded 200,000 characters and was truncated).",
       too_large: "This message exceeded 16 MiB; only headers were recorded.", unreadable: "The body could not be parsed.",
       unavailable: "The server did not return the message body.", legacy: "Only the message ID was recorded before this update; its subject and body cannot be recovered here."
     }
@@ -90,10 +164,13 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
     return () => { current = false; window.clearTimeout(timer); };
   }, [search, page, version, replyVersion]);
 
+    const note = (key: string) => t.notes[key as keyof typeof t.notes] ?? "";
   const filteredRows = rows.filter(mail => !hiddenKinds[mail.kind]);
   const displayBody = (body: string) => body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i, "");
   const selectedMail = filteredRows.slice(0, 50).find(item => item.id === selected);
-  const selectedBody = selectedMail ? displayBody(selectedMail.body) : "";
+  const selectedBody = selectedMail
+    ? htmlToMarkdown(displayBody(selectedMail.body))
+    : "";
   const date = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language) : t.unknown;
   const shortDate = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false
@@ -106,12 +183,6 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
       : ["new_task_ack", "resume_ack", "progress"].includes(mail.kind) ? "progress" : "neutral";
     return <span className={`badge badge-sm mail-kind mail-kind-${tone}`} title={mail.kind || t.legacyKind}>{label}</span>;
   };
-  const note = (key: string) => t.notes[key as keyof typeof t.notes] ?? "";
-  // HTML-only messages stay as raw source; everything else renders as Markdown.
-  const isHtmlBody = (mail: MailRecord, body: string) =>
-    mail.archive_note === "html" || mail.archive_note === "html_truncated"
-    || /<[a-z][^>]*>/i.test(body);
-
   return <section className="history-page" aria-label={t.title}>
     {loading && rows.length === 0 && <p className="history-message" role="status">{t.loading}</p>}
     {!loading && !error && filteredRows.length === 0 && <div className="history-message"><strong>{rows.length > 0 ? t.filteredEmpty : (search ? t.noMatches : t.empty)}</strong>
@@ -140,9 +211,9 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
             </div>
             {selectedMail.direction === "out" && selectedMail.detail && <p className="history-error"><strong>{t.lastError}: </strong>{selectedMail.detail}</p>}
             {note(selectedMail.archive_note) && <p className="history-note">{note(selectedMail.archive_note)}</p>}
-            {isHtmlBody(selectedMail, selectedMail.body) || !selectedMail.body
-              ? <pre>{selectedMail.body || t.noBody}</pre>
-              : <div className="history-markdown"><ReactMarkdown>{selectedBody}</ReactMarkdown></div>}
+            {!selectedMail.body
+              ? <pre>{t.noBody}</pre>
+              : <div className="history-markdown"><ReactMarkdown remarkPlugins={[remarkBreaks]}>{selectedBody}</ReactMarkdown></div>}
         </article>}
       </div>
       <div className="history-pagination"><button type="button" className="btn btn-ghost btn-sm" disabled={page === 0} onClick={() => setPage(page - 1)}>{t.previous}</button>
