@@ -83,6 +83,31 @@ const htmlToMarkdown = (html: string): string => {
   walk(doc.body);
   return md.join("").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 };
+// EMA report bodies (状态/Agent 回复/追踪信息 layout): pull the Agent response to
+// the front, separate the rest with a divider, and drop the tracking block entirely.
+const restructureReport = (body: string): { response: string; rest: string } | null => {
+  const lines = body.split(/\r?\n/);
+  const head = (i: number) => lines[i]?.trim() ?? "";
+  let resp = -1; let next = -1; let track = -1; let status = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const l = head(i);
+    if (resp < 0 && /^(Agent\s*回复|Agent\s*response)\s*[:：]/.test(l)) resp = i;
+    if (next < 0 && /^(下一步|Next\s*step)\s*[:：]/.test(l)) next = i;
+    if (track < 0 && /^(追踪信息|Tracking)\s*[:：]/.test(l)) track = i;
+    if (status < 0 && /^(状态|Status)\s*[:：]/.test(l)) status = i;
+  }
+  if (resp < 0 || (track < 0 && status < 0)) return null;
+  const respEnd = next > resp ? next : track > resp ? track : lines.length;
+  const response = lines.slice(resp + 1, respEnd).join("\n").trim();
+  if (!response) return null;
+  const headPart = lines.slice(0, resp).join("\n").trim();
+  let tailPart = "";
+  if (next > resp) {
+    tailPart = lines.slice(next, track > next ? track : lines.length).join("\n").trim();
+  }
+  const rest = [headPart, tailPart].filter(Boolean).join("\n\n");
+  return { response, rest };
+};
 
 type MailRecord = {
   id: string; message_id: string; direction: "in" | "out";
@@ -171,6 +196,7 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
   const selectedBody = selectedMail
     ? htmlToMarkdown(displayBody(selectedMail.body))
     : "";
+  const report = selectedBody ? restructureReport(selectedBody) : null;
   const date = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language) : t.unknown;
   const shortDate = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false
@@ -214,7 +240,15 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
             {note(selectedMail.archive_note) && <p className="history-note">{note(selectedMail.archive_note)}</p>}
             {!selectedMail.body
               ? <pre>{t.noBody}</pre>
-              : <div className="history-markdown"><ReactMarkdown remarkPlugins={[remarkBreaks]}>{selectedBody}</ReactMarkdown></div>}
+              : report
+                ? <div className="history-markdown">
+                    <ReactMarkdown remarkPlugins={[remarkBreaks]}>{report.response}</ReactMarkdown>
+                    {report.rest && <>
+                      <hr className="detail-divider"/>
+                      <ReactMarkdown remarkPlugins={[remarkBreaks]}>{report.rest}</ReactMarkdown>
+                    </>}
+                  </div>
+                : <div className="history-markdown"><ReactMarkdown remarkPlugins={[remarkBreaks]}>{selectedBody}</ReactMarkdown></div>}
         </article>}
       </div>
       <div className="history-pagination"><button type="button" className="btn btn-ghost btn-sm" disabled={page === 0} onClick={() => setPage(page - 1)}>{t.previous}</button>
