@@ -19,6 +19,7 @@
 .app .detail-back { padding-left: 0; color: var(--ema-muted); margin-bottom: 10px; }
 .history-detail-top { display: flex; justify-content: space-between; gap: 12px; color: var(--ema-muted); font-size: 11px; }
 .history-detail h2 { margin: 8px 0 12px; font-size: 16px; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.detail-divider { border: 0; border-top: 1px dashed #d4d8de; margin: 12px 0 14px; }
 .message-meta { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 14px; color: var(--ema-muted); font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .history-detail dl { display: grid; gap: 8px; margin: 16px 0 0; font-size: 12px; }
 .history-detail dl div { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 12px; }
@@ -46,13 +47,13 @@
 .mail-kind-neutral { background: #f0f1f3; color: #606975; }
 .mail-kind-task { background: #eaf1ff; color: #245cb1; }
 .mail-kind-result { background: #eaf5ef; color: #286844; }
-.mail-kind-progress { background: #f2effa; color: #69508e; }
+.mail-kind-progress { background: #eaf1ff; color: #245cb1; }
 .mail-kind-error { background: #fff0ed; color: #a2392e; }
 
 .agent-reply { margin: 0 0 16px; padding: 12px; background: var(--color-base-200); border-radius: 6px; }
 .reply-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; }
 .reply-heading strong { flex: 1; font-weight: 550; }
-.reply-agent { display: inline-flex; align-items: center; gap: 5px; color: var(--color-primary); font-weight: 650; }
+.reply-agent { display: inline-flex; align-items: center; gap: 5px; color: var(--ema-blue); font-weight: 650; }
 .history-detail .reply-context { gap: 7px; margin: 10px 0 0; }
 .history-detail .reply-context > div { grid-template-columns: 90px minmax(0, 1fr); gap: 8px; }
 .reply-context dt { display: flex; align-items: center; gap: 4px; }
@@ -61,7 +62,7 @@
 .reply-compose { display: grid; gap: 7px; margin-top: 14px; }
 .reply-compose label { font-size: 12px; font-weight: 550; }
 .app .reply-compose .textarea { width: 100%; min-height: 110px; padding: 10px; resize: vertical; border: 0; box-shadow: none; background: var(--color-base-100); color: var(--color-base-content); font: inherit; font-size: 12px; line-height: 1.6; }
-.reply-compose .textarea:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
+.reply-compose .textarea:focus-visible { outline: 2px solid var(--ema-blue); outline-offset: 2px; }
 .reply-compose-footer { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px; }
 .reply-compose-footer > div { display: flex; gap: 6px; margin-left: auto; }
 .reply-hint, .reply-error, .reply-success, .reply-load-error { margin: 8px 0 0; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }

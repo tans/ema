@@ -199,10 +199,11 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
         </div>
         {selectedMail && <article className="history-detail" aria-live="polite">
             <button type="button" className="btn btn-ghost detail-back" onClick={() => setSelected(null)}><ArrowLeft size={16}/>{t.back}</button>
+            <AgentReply recordId={selectedMail.id} language={language} version={version + replyVersion} onSubmitted={() => setReplyVersion(value => value + 1)}/>
+            <hr className="detail-divider"/>
             <div className="history-detail-top">{badge(selectedMail)}
               <time>{selectedMail.original_date || date(selectedMail.created_at)}</time></div>
             <h2>{selectedMail.subject || t.noSubject}</h2>
-            <AgentReply recordId={selectedMail.id} language={language} version={version + replyVersion} onSubmitted={() => setReplyVersion(value => value + 1)}/>
             <div className="message-meta">
               <span>{t.from}: {selectedMail.sender || t.unknown}</span>
               <span>{t.to}: {selectedMail.recipient || t.unknown}</span>

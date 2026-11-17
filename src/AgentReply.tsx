@@ -1,7 +1,7 @@
 import { notify } from "./Toast";
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import { CornerUpLeft, Folder, Send, Terminal } from "react-feather";
+import { CornerUpLeft, Send, Terminal } from "react-feather";
 import "daisyui/components/textarea.css";
 
 type Context = { agent: string; cwd: string; native_session: string; session_id: string | null; blocked: string | null };
@@ -68,10 +68,7 @@ export default function AgentReply({ recordId, language, version, onSubmitted }:
   const submitting = busyId === recordId;
   return <section className="agent-reply" aria-label={t.title}>
     <div className="reply-heading"><span className="reply-agent"><Terminal size={15}/>{context.agent}</span><strong>{t.title}</strong>
-      {!open && <button type="button" className="btn btn-ghost btn-sm" disabled={!!blocked || busyId !== null} onClick={() => setOpen(true)}><CornerUpLeft size={14}/>{t.reply}</button>}</div>
-    <dl className="reply-context">
-      <div><dt><Folder size={13}/>{t.directory}</dt><dd className="reply-directory">{context.cwd || t.unknownDirectory}</dd></div>
-    </dl>
+      {!open && <button type="button" className="btn btn-primary btn-sm" disabled={!!blocked || busyId !== null} onClick={() => setOpen(true)}><CornerUpLeft size={14}/>{t.reply}</button>}</div>
     {blocked && <p className="reply-hint" role="status">{blocked}</p>}
     {open && <form className="reply-compose" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <label htmlFor="agent-instruction">{t.instruction}</label>

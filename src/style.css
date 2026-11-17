@@ -48,8 +48,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .language { background: transparent; padding: 5px; color: var(--ema-muted); max-width: 110px; }
 .app-content { padding: 2px 8px 4px; margin: 0 auto; display: flex; flex-direction: column; height: calc(100svh - 40px); }
 .login-gate { min-height: calc(100svh - 40px); display: flex; align-items: center; justify-content: center; flex-direction: column; gap: 20px; padding: 32px; }
-.app .login-button, .app .primary-button { background: #24272c; color: #fff; padding: 7px 16px; }
-.app .login-button:hover, .app .primary-button:hover:not(:disabled) { background: #42464d; }
+.app .login-button, .app .primary-button { background: var(--ema-blue); color: #fff; padding: 7px 16px; }
+.app .login-button:hover, .app .primary-button:hover:not(:disabled) { background: #0552cc; }
 .login-gate .notice { max-width: 420px; text-align: center; }
 .loading { display: grid; place-items: center; color: var(--ema-muted); }
 .settings-page { max-width: 520px; margin: 4px auto 0; padding: 8px 16px 24px; }
@@ -110,3 +110,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .app .header-search .input { min-height: 28px; height: 28px; padding: 4px 10px 4px 30px; font-size: 12px; }
 .app .refresh-button { flex-shrink: 0; color: var(--ema-muted); }
 .app .settings-button { flex-shrink: 0; }
+
+/* Primary action buttons: brand blue + white text */
+.app .btn-primary, .app .btn.btn-primary {
+  background: var(--ema-blue); border: 0; color: #fff;
+}
+.app .btn-primary:hover:not(:disabled), .app .btn.btn-primary:hover:not(:disabled) { background: #0552cc; color: #fff; }
+.app .btn-primary:disabled, .app .btn.btn-primary:disabled { background: #b9d2f5; color: #fff; }
