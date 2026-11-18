@@ -9,14 +9,14 @@ type Draft = { body: string; requestId: string };
 const copy = {
   "zh-CN": {
     title: "继续 Agent 会话", directory: "运行目录", session: "Agent 会话", ema: "EMA 会话", unknownDirectory: "未提供目录",
-    reply: "回复此会话", instruction: "本次指令", placeholder: "补充要求，让 Agent 从当前会话继续…", cancel: "收起",
+    project: "项目", reply: "回复此会话", instruction: "本次指令", placeholder: "补充要求，让 Agent 从当前会话继续…", cancel: "收起",
     send: "提交并继续", sending: "正在提交…", accepted: "已提交到原会话，回执和结果将通过邮件返回。", hint: "直接续接原 Agent 会话，回执和结果通过邮件返回。",
     failed: "提交失败，内容已保留。", contextFailed: "无法读取会话信息", retry: "重试", limit: "最多 12,000 字",
     blocked: { paused: "请先在设置中开启任务执行。", owner_not_allowed: "会话所属邮箱不在允许列表中。", unsupported: "此 Agent 暂不支持续接。", not_installed: "本机未找到此 Agent。", directory_unavailable: "原运行目录已不可用。", session_unavailable: "原会话文件已不可用。" }
   },
   en: {
     title: "Continue Agent conversation", directory: "Working directory", session: "Agent session", ema: "EMA session", unknownDirectory: "No directory provided",
-    reply: "Reply to conversation", instruction: "Your instruction", placeholder: "Add instructions to continue this conversation…", cancel: "Collapse",
+    project: "Project", reply: "Reply to conversation", instruction: "Your instruction", placeholder: "Add instructions to continue this conversation…", cancel: "Collapse",
     send: "Submit and continue", sending: "Submitting…", accepted: "Submitted to the original conversation. Acknowledgment and results will arrive by email.", hint: "Continue this Agent conversation. Acknowledgment and results arrive by email.",
     failed: "Submission failed. Your draft is preserved.", contextFailed: "Could not load conversation", retry: "Retry", limit: "Up to 12,000 characters",
     blocked: { paused: "Enable task execution in settings first.", owner_not_allowed: "The conversation owner is not in the allowlist.", unsupported: "This Agent does not support resuming yet.", not_installed: "This Agent is not installed.", directory_unavailable: "The original working directory is unavailable.", session_unavailable: "The original session file is unavailable." }
@@ -66,9 +66,11 @@ export default function AgentReply({ recordId, language, version, onSubmitted }:
   if (!context || contextId !== recordId) return null;
   const blocked = context.blocked ? t.blocked[context.blocked as keyof typeof t.blocked] ?? context.blocked : "";
   const submitting = busyId === recordId;
+  const project = context.cwd ? context.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "" : "";
   return <section className="agent-reply" aria-label={t.title}>
     <div className="reply-heading"><span className="reply-agent"><Terminal size={15}/>{context.agent}</span><strong>{t.title}</strong>
       {!open && <button type="button" className="btn btn-primary btn-sm" disabled={!!blocked || busyId !== null} onClick={() => setOpen(true)}><CornerUpLeft size={14}/>{t.reply}</button>}</div>
+    {context.cwd && <p className="reply-context-line">{t.project}：{project || t.unknownDirectory} · {t.directory}：{context.cwd}</p>}
     {blocked && <p className="reply-hint" role="status">{blocked}</p>}
     {open && <form className="reply-compose" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <label htmlFor="agent-instruction">{t.instruction}</label>
