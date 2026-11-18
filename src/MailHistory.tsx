@@ -10,6 +10,7 @@ import "./mail-history.css";
 import AgentReply from "./AgentReply";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
+import remarkGfm from "remark-gfm";
 
 const htmlToMarkdown = (html: string): string => {
   const doc = new DOMParser().parseFromString(html, "text/html");
@@ -215,7 +216,7 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
             {!selectedMail.body
               ? <pre>{t.noBody}</pre>
               : <div className="history-markdown">
-                  <ReactMarkdown remarkPlugins={[remarkBreaks]}>{selectedBody}</ReactMarkdown>
+                  <ReactMarkdown remarkPlugins={[remarkBreaks, remarkGfm]}>{selectedBody}</ReactMarkdown>
                 </div>}
         </article>}
       </div>
