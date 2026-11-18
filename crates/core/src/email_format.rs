@@ -92,9 +92,12 @@ pub fn render(
     let response = sections
         .iter()
         .find(|(label, value)| *label == response_label && !value.trim().is_empty());
-    let mut body = summary.to_string();
+    let mut body = summary.trim().to_string();
     if let Some((label, value)) = response {
-        body.push_str(&format!("\n\n{label}{separator}\n{value}"));
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&format!("{label}{separator}\n{value}"));
         body.push_str("\n\n------");
     }
     for (label, value) in fields.iter().filter(|(_, v)| !v.trim().is_empty()) {

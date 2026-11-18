@@ -269,8 +269,7 @@ impl Gateway {
         self.database.finish(&job.id, success, &report)?;
         // Refresh the native session ID learned while running.
         let session = self.database.session(&job.session_id)?;
-        let summary = if success { text(&cfg.language,"本轮执行结束，请查看 Agent 回复。","This execution round has ended. Review the Agent response.") }
-            else { text(&cfg.language,"本轮执行失败，请查看原因。","This execution round failed. Review the reason.") };
+        let summary = "";
         let body = fmt::task_report(&cfg.language, &session, &job.id, summary,
             if success { text(&cfg.language,"完成","Completed") } else { text(&cfg.language,"失败","Failed") },
             &[(text(&cfg.language,"结果 / 原因","Result / reason"), &fmt::excerpt(&report,fmt::RESULT_LIMIT,&cfg.language))],

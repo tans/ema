@@ -210,7 +210,7 @@ pub(super) fn format(agent: &str, ev: &agent_hooks::event::NormalizedEvent, lang
         ""
     };
     let body = fmt::render(language,
-        text(language,"收到本地 Agent 的会话报告。","A local Agent session report was received."),
+        "",
         &[(text(language,"状态","Status"),state), ("Agent",agent),
           (text(language,"项目","Project"),&project), (text(language,"运行目录","Working directory"),cwd)],
         &[(text(language,"本次指令","Instruction"), if task.is_empty() { text(language,"未获取","Unavailable") } else { &task }),
