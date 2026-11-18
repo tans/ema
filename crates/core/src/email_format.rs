@@ -81,29 +81,35 @@ pub fn render(
     fields: &[(&str, &str)],
     sections: &[(&str, &str)],
     next: &str,
-    trace: &[(&str, &str)],
+    _trace: &[(&str, &str)],
 ) -> String {
     let separator = text(language, "：", ": ");
+    // The Agent response is the payload of these emails: put it first, then a
+    // divider, then the remaining metadata. This keeps the mailbox copy and the
+    // EMA detail view identical (EMA only adds formatting, never rewrites or
+    // drops content). Tracking identifiers are no longer emitted at all.
+    let response_label = text(language, "Agent 回复", "Agent response");
+    let response = sections
+        .iter()
+        .find(|(label, value)| *label == response_label && !value.trim().is_empty());
     let mut body = summary.to_string();
+    if let Some((label, value)) = response {
+        body.push_str(&format!("\n\n{label}{separator}\n{value}"));
+        body.push_str("\n\n------");
+    }
     for (label, value) in fields.iter().filter(|(_, v)| !v.trim().is_empty()) {
         body.push_str(&format!("\n{label}{separator}{}", single_line(value, 2048)));
     }
-    for (label, value) in sections.iter().filter(|(_, v)| !v.trim().is_empty()) {
+    for (label, value) in sections
+        .iter()
+        .filter(|(label, v)| !v.trim().is_empty() && *label != response_label)
+    {
         body.push_str(&format!("\n\n{label}{separator}\n{value}"));
     }
     body.push_str(&format!(
         "\n\n{}{separator}\n{next}",
         text(language, "下一步", "Next step")
     ));
-    if trace.iter().any(|(_, v)| !v.is_empty()) {
-        body.push_str(&format!(
-            "\n\n{}{separator}",
-            text(language, "追踪信息", "Tracking")
-        ));
-        for (label, value) in trace.iter().filter(|(_, v)| !v.is_empty()) {
-            body.push_str(&format!("\n{label}{separator}{}", single_line(value, 2048)));
-        }
-    }
     body
 }
 pub fn task_report(
