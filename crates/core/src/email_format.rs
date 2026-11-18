@@ -106,10 +106,12 @@ pub fn render(
     {
         body.push_str(&format!("\n\n{label}{separator}\n{value}"));
     }
-    body.push_str(&format!(
-        "\n\n{}{separator}\n{next}",
-        text(language, "下一步", "Next step")
-    ));
+    if !next.trim().is_empty() {
+        body.push_str(&format!(
+            "\n\n{}{separator}\n{next}",
+            text(language, "下一步", "Next step")
+        ));
+    }
     body
 }
 pub fn task_report(

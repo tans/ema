@@ -304,7 +304,7 @@ impl Database {
         let native = existing.and_then(|s| s.agent_session.clone()).or_else(|| hook.map(|r| r.native_session.clone()));
         let session = Session { id: session_id.clone(), owner: owner.into(), agent: agent.into(), project: project.into(),
             cwd: cwd.map(str::to_owned), agent_session: native, subject: subject.into(), root_mid: String::new(), last_mid: String::new() };
-        let next = if enqueue { text(language, "回执发送后开始处理，请等待结果。可直接回复补充要求。", "Processing starts after this acknowledgment is sent. Wait for the result or reply with additional instructions.") }
+        let next = if enqueue { "" }
             else { text(language, "请直接回复项目名称或项目目录。", "Reply with the project name or working directory.") };
         let body = fmt::task_report(language, &session, &job_id, text(language, "已收到本次指令。", "Your instruction has been received."), status,
             &[(text(language, "本次指令", "Instruction"), &fmt::excerpt(task, fmt::TASK_LIMIT, language))], next);
@@ -544,7 +544,7 @@ impl Database {
             body:fmt::render(language, text(language,"这是 EMA 邮件发送测试，未创建 Agent 任务。","This is an EMA delivery test. No Agent task was created."),
                 &[(text(language,"发送时间","Sent at"), &chrono::Utc::now().to_rfc3339())],
                 &[(text(language,"验证范围","Scope"),text(language,"收到此邮件可确认本次 SMTP 投递；不代表入站轮询或 Agent 执行已验证。","Receipt confirms this SMTP delivery only. Inbound polling and Agent execution are not verified."))],
-                text(language,"无需回复；请在 EMA 查看发送记录。","No reply needed. Check delivery history in EMA."), &[]), attempts:0,
+                "", &[]), attempts:0,
             kind:"test".to_string(),
         };
         outgoing.body=fmt::envelope("test",&outgoing.message_id,&outgoing.body);

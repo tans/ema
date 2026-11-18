@@ -115,7 +115,7 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
                     let summary = format!("{} {minutes} {}", text(&config.language,"任务已运行","Task has been running for"), text(&config.language,"分钟，Agent 进程仍在运行。","minutes; the Agent process is still running."));
                     let text = fmt::task_report(&config.language,&current,&job.id,&summary,text(&config.language,"运行中","Running"),
                         &[(text(&config.language,"观察信息","Observed activity"), &observed)],
-                        text(&config.language,"请等待结果邮件；此通知不代表任务完成。可直接回复补充要求。","Wait for the result email. This update does not confirm completion. Reply with additional instructions if needed."));
+                        "");
                     db.queue_reply(&session.id, &config.mail.address, &text, "progress", &config.language)?;
                 }
             }
