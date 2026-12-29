@@ -12,6 +12,7 @@ pub const KINDS: &[&str] = &[
     "hook",
     "test",
     "device",
+    "query",
 ];
 
 pub fn text<'a>(language: &str, zh: &'a str, en: &'a str) -> &'a str {
@@ -91,7 +92,7 @@ pub fn envelope(kind: &str, mid: &str, body: &str) -> String {
     let line = marker(kind, mid);
     if marker_id(&body)==Some(mid) || footer_marker_id(&body)==Some(mid) {
         body.to_owned()
-    } else if matches!(kind,"new_task_ack"|"resume_ack"|"progress"|"result"|"error") {
+    } else if matches!(kind,"new_task_ack"|"resume_ack"|"progress"|"result"|"error"|"query") {
         format!("{}\n\n------\n{line}",body.trim_end())
     } else {
         format!("{line}\n\n{body}")

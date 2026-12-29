@@ -5,6 +5,7 @@ pub mod config;
 pub mod db;
 pub mod mail;
 pub mod email_format;
+pub mod task_query;
 pub mod hooks;
 #[cfg(unix)]
 pub mod hooks_alma;
@@ -196,6 +197,15 @@ impl Gateway {
         // Old clients may still include an EMA-Code. It no longer authorizes
         // execution, but must never reach an Agent or persisted task prompt.
         // Metadata-only status queries are never handed to an Agent.
+        if let Some(query)=task_query::parse(&incoming.subject) {
+            if incoming.body.trim_start().starts_with("EMA-Device:") && device::targeted_body(&incoming.body,&self.device_id()?).is_err(){
+                return Ok("wrong_device");
+            }
+            let admin=cfg.task_query_admins.iter().any(|v|v.eq_ignore_ascii_case(&incoming.sender));
+            self.database.queue_task_query(&incoming.message_id,&cfg.mail.address,&incoming.sender,&incoming.subject,query,admin,&cfg.language)?;
+            self.outbox_ready.notify_one();
+            return Ok("task_query");
+        }
         if let Some(target)=incoming.subject.strip_prefix("EMA Status ") {
             if !device::report_enabled(cfg) || !incoming.sender.eq_ignore_ascii_case(&cfg.presence_recipient)
                 || target.trim()!=self.device_id()? { return Ok("wrong_device"); }
@@ -410,8 +420,10 @@ impl Gateway {
             if outgoing.kind=="progress" && (!live.enabled || live.mail.address!=cfg.mail.address || !self.database.progress_is_current(&outgoing.id)?) {continue;}
             if outgoing.kind=="device" && !self.database.device_report_current(
                 &outgoing.id,&live.mail.address,&live.presence_recipient,device::report_enabled(&live))? {continue;}
-            // Use current validated settings for device reports; legacy sending is unchanged.
-            let mail_config = if outgoing.kind=="device" {live.mail.clone()} else {cfg.mail.clone()};
+            if outgoing.kind=="query" && !self.database.task_query_current(&outgoing.id,&live.mail.address,
+                live.enabled && live.is_allowed(&outgoing.recipient),live.task_query_admins.iter().any(|v|v.eq_ignore_ascii_case(&outgoing.recipient)))?{continue;}
+            // Use current validated settings for device and task query reports; legacy sending is unchanged.
+            let mail_config = if matches!(outgoing.kind.as_str(),"device"|"query") {live.mail.clone()} else {cfg.mail.clone()};
             let sender=mail_config.address.clone();
             let password = pass.clone();
             let id = outgoing.id.clone();
@@ -451,6 +463,60 @@ mod mail_regression_tests {
         mail::Incoming { uid: 1, message_id: "<user-task@example.com>".into(),
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
+    }
+    #[tokio::test]
+    async fn task_queries_are_numbered_scoped_and_not_agent_jobs(){
+        let (gateway,dir)=gateway();
+        let mut cfg=gateway.settings();
+        cfg.enabled=true;
+        cfg.language="en".into();
+        cfg.allowlist.push("other@example.com".into());
+        let owner=cfg.mail.address.clone();
+        let s1=gateway.database.store_inbound("<one@test>",&owner,None,"pi","_agent_memory",
+            "pi First","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap().unwrap();
+        assert!(gateway.database.store_inbound("<one@test>",&owner,None,"pi","_agent_memory",
+            "pi First","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap().is_none());
+        gateway.database.store_inbound("<two@test>",&owner,None,"codex","_agent_memory",
+            "codex Second","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap();
+        gateway.database.store_inbound("<other@test>","other@example.com",None,"pi","_agent_memory",
+            "pi PrivateOther","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap();
+        gateway.database.store_inbound("<different@test>",&owner,None,"pi","_agent_memory",
+            "pi DifferentMailbox","Do it",Some(dir.to_str().unwrap()),true,"different@example.com","Do it",None,"en").unwrap();
+        let mut q=incoming("");
+        q.message_id="<query@test>".into();
+        q.sender=owner.clone();
+        q.subject="EMA Tasks".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        let out=gateway.database.pending_outbox(true).unwrap();
+        let query=out.iter().filter(|r|r.kind=="query").collect::<Vec<_>>();
+        assert_eq!(query.len(),1);
+        assert!(query[0].body.contains("#1 · PI")&&query[0].body.contains("#2 · CODEX"));
+        assert!(!query[0].body.contains("PrivateOther")&&!query[0].body.contains("DifferentMailbox"));
+        assert_eq!(gateway.database.stats().unwrap().pending_jobs,4);
+        assert!(out.iter().any(|r|r.body.starts_with("#1 · Queued · PI")));
+        // A query while a real Agent job is running still returns immediately, and
+        // a follow-up in the same native session gets its own unique task number.
+        for ack in out.iter().filter(|r|r.kind=="new_task_ack"){
+            gateway.database.outbox_result(&ack.id,None,0,true,&owner).unwrap();
+        }
+        let job=gateway.database.claim().unwrap().unwrap();
+        q.message_id="<query-one@test>".into();q.subject="EMA Task 1".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|r|r.kind=="query"&&r.body.contains("#1 · PI · Running")));
+        gateway.database.finish(&job.id,true,"OK").unwrap();
+        let session=gateway.database.session(&s1).unwrap();
+        gateway.database.store_inbound("<follow@test>",&owner,Some(&session),"pi","_agent_memory",
+            "Re: pi First","Continue",Some(dir.to_str().unwrap()),true,&owner,"Continue",None,"en").unwrap();
+        drop(gateway);
+        let reopened=Gateway::open(dir.clone()).unwrap();
+        let mut q2=q.clone();q2.message_id="<query-history@test>".into();q2.subject="EMA Tasks History".into();
+        assert_eq!(reopened.on_message(&cfg,q2).await.unwrap(),"task_query");
+        let out=reopened.database.pending_outbox(true).unwrap();
+        assert!(out.iter().any(|r|r.body.starts_with("#4 · Queued · PI")));
+        assert!(out.iter().any(|r|r.kind=="query"&&r.body.contains("#1 · PI · Completed")&&r.body.contains("#4 · PI")));
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn progress_coalesces_unsent_notices_and_interruption_is_queued_once(){

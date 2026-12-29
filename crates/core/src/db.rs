@@ -83,7 +83,7 @@ pub struct Database(pub Mutex<Connection>);
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-        let c = Connection::open(path)?;
+        let mut c = Connection::open(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -201,6 +201,54 @@ impl Database {
         if !jobs_cols.iter().any(|name|name=="interruption_receipt_pending") {
             c.execute("ALTER TABLE jobs ADD COLUMN interruption_receipt_pending INTEGER NOT NULL DEFAULT 0",[])?;
         }
+        // Preserve a private pre-migration snapshot for existing job history. VACUUM
+        // INTO includes committed WAL data; the migration below is transactional.
+        if !jobs_cols.iter().any(|name|name=="display_no") &&
+            c.query_row("SELECT EXISTS(SELECT 1 FROM jobs)",[],|r|r.get::<_,bool>(0))?{
+            let backup=path.with_extension(format!("before-task-numbers-{}.sqlite3",Uuid::new_v4()));
+            let mut options=std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+            drop(options.open(&backup)?);
+            if let Err(error)=c.execute("VACUUM INTO ?1",[backup.to_string_lossy().as_ref()]){
+                let _=std::fs::remove_file(&backup);
+                return Err(error.into());
+            }
+        }
+        // Additive task ledger migration, scoped by this local database and mailbox.
+        // Existing UUIDs and Agent sessions remain unchanged.
+        {
+            let tx=c.transaction()?;
+            for (name,definition) in [("display_no","INTEGER"),("task_mailbox","TEXT NOT NULL DEFAULT ''"),("task_owner","TEXT NOT NULL DEFAULT ''"),("task_subject","TEXT NOT NULL DEFAULT ''"),("created_at","INTEGER")]{
+                if !jobs_cols.iter().any(|column|column==name){
+                    tx.execute(&format!("ALTER TABLE jobs ADD COLUMN {name} {definition}"),[])?;
+                }
+            }
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS task_sequences(mailbox TEXT PRIMARY KEY, high_water INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS task_query_events(mailbox TEXT NOT NULL, incoming_mid TEXT NOT NULL, PRIMARY KEY(mailbox,incoming_mid));
+                CREATE UNIQUE INDEX IF NOT EXISTS job_display_no ON jobs(task_mailbox,display_no);
+                CREATE INDEX IF NOT EXISTS jobs_owner_and_number ON jobs(task_mailbox,task_owner,display_no);")?;
+            tx.execute("UPDATE jobs SET task_mailbox=COALESCE((SELECT lower(trim(o.sender)) FROM outbox o WHERE o.id=jobs.ack_outbox_id AND (EXISTS(SELECT 1 FROM mail_inbox i WHERE i.message_id=o.in_reply_to AND lower(i.mailbox)=lower(o.sender) AND lower(i.sender)=lower(o.recipient)) OR EXISTS(SELECT 1 FROM local_replies l WHERE l.message_id=o.in_reply_to AND lower(l.mailbox)=lower(o.sender) AND lower(l.sender)=lower(o.recipient)))),''),
+                task_owner=COALESCE((SELECT lower(s.owner) FROM sessions s WHERE s.id=jobs.session_id),''),
+                task_subject=COALESCE((SELECT s.subject FROM sessions s WHERE s.id=jobs.session_id),''),
+                created_at=COALESCE((SELECT o.created_at FROM outbox o WHERE o.id=jobs.ack_outbox_id),started_at,completed_at)
+                WHERE display_no IS NULL",[])?;
+            // Only known mailbox history is eligible for remote disclosure. Unknown old rows
+            // receive a private local sequence; they cannot appear in any mailbox query.
+            let legacy={
+                let mut st=tx.prepare("SELECT id,task_mailbox FROM jobs WHERE display_no IS NULL ORDER BY rowid")?;
+                let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            tx.execute("INSERT INTO task_sequences(mailbox,high_water) SELECT task_mailbox,MAX(display_no) FROM jobs WHERE display_no IS NOT NULL GROUP BY task_mailbox
+                ON CONFLICT(mailbox) DO UPDATE SET high_water=MAX(high_water,excluded.high_water)",[])?;
+            for (id,mailbox) in legacy{
+                let number=Self::next_task_no(&tx,&mailbox)?;
+                tx.execute("UPDATE jobs SET display_no=?1 WHERE id=?2",params![number,id])?;
+            }
+            tx.commit()?;
+        }
         // Mark only newly interrupted jobs for a one-time receipt, not historical ones.
         // Never replay an interrupted agent run without human intervention.
         c.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1 WHERE state='running'",[])?;
@@ -210,6 +258,11 @@ impl Database {
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.0.lock().map_err(|_| anyhow::anyhow!("database mutex poisoned"))
+    }
+    fn next_task_no(tx:&rusqlite::Transaction<'_>,mailbox:&str)->Result<i64>{
+        tx.execute("INSERT OR IGNORE INTO task_sequences(mailbox,high_water) VALUES(?1,0)",[mailbox])?;
+        tx.execute("UPDATE task_sequences SET high_water=high_water+1 WHERE mailbox=?1",[mailbox])?;
+        Ok(tx.query_row("SELECT high_water FROM task_sequences WHERE mailbox=?1",[mailbox],|r|r.get(0))?)
     }
     fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         Ok(Session { id:r.get(0)?, owner:r.get(1)?, agent:r.get(2)?,
@@ -310,6 +363,10 @@ impl Database {
             params![mid, if existing.is_some() || hook.is_some() {"resume_task"} else {"new_task"}])?;
         tx.execute("UPDATE sessions SET last_mid=?1 WHERE id=?2",params![mid,session_id])?;
         let job_id=Uuid::new_v4().to_string();
+        let task_mailbox=mailbox.trim().to_ascii_lowercase();
+        let task_owner=owner.trim().to_ascii_lowercase();
+        let display_no=Self::next_task_no(&tx,&task_mailbox)?;
+        let task_subject=fmt::single_line(&crate::mail::redact_access_codes(subject),120);
         let outbox_id=Uuid::new_v4().to_string();
         let status = if enqueue { text(language, "已排队", "Queued") } else { text(language, "待补充信息，尚未执行", "Awaiting input; not started") };
         let native = existing.and_then(|s| s.agent_session.clone()).or_else(|| hook.map(|r| r.native_session.clone()));
@@ -319,6 +376,7 @@ impl Database {
             else { text(language, "请直接回复项目名称或项目目录。", "Reply with the project name or working directory.") };
         let body = fmt::task_report(language, &session, &job_id, text(language, "已收到本次指令。", "Your instruction has been received."), status,
             &[(text(language, "本次指令", "Instruction"), &fmt::excerpt(task, fmt::TASK_LIMIT, language))], next);
+        let body=format!("#{display_no} · {body}");
         let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
         let out_mid=format!("<ema-{}@{}>",Uuid::new_v4(),domain);
         let root=existing.map(|s|s.root_mid.as_str())
@@ -333,8 +391,8 @@ impl Database {
         tx.execute("INSERT INTO messages(message_id,session_id,direction,created_at)
             VALUES(?1,?2,'out',strftime('%s','now'))",params![out_mid,session_id])?;
         tx.execute("UPDATE sessions SET last_mid=?1 WHERE id=?2",params![out_mid,session_id])?;
-        tx.execute("INSERT INTO jobs(id,session_id,prompt,state,ack_outbox_id) VALUES(?1,?2,?3,?4,?5)",
-            params![job_id,session_id,prompt,if enqueue {"queued"} else {"awaiting_directory"},outbox_id])?;
+        tx.execute("INSERT INTO jobs(id,session_id,prompt,state,ack_outbox_id,display_no,task_mailbox,task_owner,task_subject,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,strftime('%s','now'))",
+            params![job_id,session_id,prompt,if enqueue {"queued"} else {"awaiting_directory"},outbox_id,display_no,task_mailbox,task_owner,task_subject])?;
         tx.commit()?;
         Ok(Some(session_id))
     }
@@ -541,12 +599,16 @@ impl Database {
             tx.query_row("SELECT message_id FROM messages WHERE session_id=?1 AND direction='in' ORDER BY rowid DESC LIMIT 1",[session_id],|r|r.get(0)).optional()?
         };
         let anchor=anchor.unwrap_or_else(||session.root_mid.clone());
+        let number:Option<i64>=if let Some(job)=job_id{
+            tx.query_row("SELECT display_no FROM jobs WHERE id=?1 AND session_id=?2",params![job,session_id],|r|r.get(0)).optional()?.flatten()
+        }else{None};
+        let body=number.map(|n|format!("#{n} · {body}")).unwrap_or_else(||body.to_owned());
         let refs = if session.root_mid == anchor { session.root_mid.clone() }
             else { format!("{} {}",session.root_mid,anchor) };
         tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,sender,created_at,kind,job_id)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,strftime('%s','now'),?9,?10)",
             params![Uuid::new_v4().to_string(),mid,session.owner,fmt::thread_subject(&session.subject),
-                anchor, refs,fmt::envelope(kind,&mid,body),mailbox,kind,job_id])?;
+                anchor, refs,fmt::envelope(kind,&mid,&body),mailbox,kind,job_id])?;
         tx.execute("INSERT INTO messages(message_id,session_id,direction,created_at)
             VALUES(?1,?2,'out',strftime('%s','now'))",params![mid,session_id])?;
         // A coalesced progress mail may never be sent. Keep final replies anchored
@@ -625,6 +687,53 @@ impl Database {
     pub fn cancel_device_reports(&self)->Result<()>{
         self.lock()?.execute("UPDATE outbox SET state='cancelled' WHERE source='device' AND state='queued'",[])?;
         Ok(())
+    }
+    /// Query and enqueue are one transaction; retrying an IMAP UID/Message-ID cannot
+    /// create duplicate receipts and the query never creates a job.
+    pub fn queue_task_query(&self, incoming_mid:&str, mailbox:&str, recipient:&str, subject:&str,
+        query:crate::task_query::Query, admin:bool, language:&str)->Result<bool>{
+        use crate::task_query::{Query,Row};
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let owner=recipient.trim().to_ascii_lowercase();
+        anyhow::ensure!(!scope.is_empty(),"task query requires a mailbox");
+        let mut c=self.lock()?;
+        let tx=c.transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO task_query_events(mailbox,incoming_mid) VALUES(?1,?2)",params![scope,incoming_mid])?==0{return Ok(false);}
+        let counts=tx.query_row("SELECT
+            COUNT(CASE WHEN state='running' THEN 1 END),COUNT(CASE WHEN state='queued' THEN 1 END),
+            COUNT(CASE WHEN state='awaiting_directory' THEN 1 END),COUNT(CASE WHEN state='completed' THEN 1 END),
+            COUNT(CASE WHEN state='failed' THEN 1 END),COUNT(CASE WHEN state='interrupted' THEN 1 END)
+            FROM jobs WHERE task_mailbox=?1 AND (?2 OR task_owner=?3)",params![scope,admin,owner],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        let (one,before)=match query{Query::One(n)=>(Some(n),None),Query::History(n)=>(None,n),_=>(None,None)};
+        let rows=if query==Query::Invalid{Vec::new()}else{
+            let mut st=tx.prepare("SELECT j.display_no,s.agent,j.task_subject,j.state,j.created_at,j.started_at,j.completed_at,
+                (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1)
+                FROM jobs j JOIN sessions s ON s.id=j.session_id
+                WHERE j.task_mailbox=?1 AND (?2 OR j.task_owner=?3) AND j.display_no IS NOT NULL
+                AND (?4 IS NULL OR j.display_no=?4) AND (?5 IS NULL OR j.display_no<?5)
+                ORDER BY CASE WHEN ?6 AND j.state IN ('running','queued','awaiting_directory') THEN 0 ELSE 1 END, j.display_no DESC LIMIT 21")?;
+            let mapped=st.query_map(params![scope,admin,owner,one,before,query==Query::Active],|r|Ok(Row{
+                number:r.get(0)?,agent:r.get(1)?,subject:r.get(2)?,state:r.get(3)?,created:r.get(4)?,started:r.get(5)?,finished:r.get(6)?,result_delivery:r.get(7)?
+            }))?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let body=crate::task_query::render(language,query,&rows,counts,chrono::Utc::now().timestamp());
+        let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
+        let mid=format!("<ema-query-{}@{}>",Uuid::new_v4(),domain);
+        tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,source,sender,created_at,kind)
+          VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8,strftime('%s','now'),'query')",
+          params![Uuid::new_v4().to_string(),mid,recipient,fmt::thread_subject(subject),incoming_mid,fmt::envelope("query",&mid,&body),
+            if admin{"task_query_admin"}else{"task_query"},mailbox])?;
+        tx.execute("UPDATE mail_inbox SET kind='task_query' WHERE message_id=?1 AND lower(mailbox)=?2",params![incoming_mid,scope])?;
+        tx.commit()?;
+        Ok(true)
+    }
+    pub fn task_query_current(&self,id:&str,mailbox:&str,allowed:bool,admin:bool)->Result<bool>{
+        let c=self.lock()?;
+        let valid=allowed && c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='queued' AND kind='query' AND lower(sender)=lower(?2) AND (source='task_query' OR (source='task_query_admin' AND ?3)))",params![id,mailbox,admin],|r|r.get::<_,bool>(0))?;
+        if !valid{c.execute("UPDATE outbox SET state='cancelled' WHERE id=?1 AND kind='query' AND state='queued'",[id])?;}
+        Ok(valid)
     }
     pub fn pending_outbox(&self, include_task:bool) -> Result<Vec<Outbound>> {
         let c=self.lock()?;
