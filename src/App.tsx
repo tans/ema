@@ -34,7 +34,7 @@ const initial: Settings = {
   language: "zh-CN", mail: qqMail(""), router: { base_url: "https://api.openai.com/v1", model: "" },
   agent_routes: agentNames.map(agent => ({ agent, prefix: agent, enabled: true })),
   allowlist: [], projects: [], codex_command: "codex", workspace_write: false,
-  poll_seconds: 30, progress_minutes: [10, 30, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
+  poll_seconds: 30, progress_minutes: [5, 20, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
 };
 const labels = {
   "zh-CN": {
