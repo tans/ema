@@ -174,7 +174,12 @@ impl Gateway {
     }
     async fn on_message(&self, cfg: &Settings, incoming: mail::Incoming) -> Result<&'static str> {
         // Self-identification must run before automated-mail filtering.
-        let marker_mid = fmt::marker_id(&incoming.body);
+        let legacy_marker=fmt::marker_id(&incoming.body);
+        let footer=fmt::footer_marker_id(&incoming.body);
+        let trusted_footer=if incoming.sender.eq_ignore_ascii_case(&cfg.mail.address){
+            match footer {Some(mid) if self.database.is_outbound(mid)?=>Some(mid),_=>None}
+        }else{None};
+        let marker_mid=legacy_marker.or(trusted_footer);
         let own_id = self.database.is_outbound(&incoming.message_id)?;
         if own_id || incoming.ema_kind.is_some() || incoming.ema_message_id.is_some() || marker_mid.is_some() {
             if let Some(mid) = incoming.ema_message_id.as_deref().or(marker_mid) {
@@ -247,7 +252,7 @@ impl Gateway {
                 &incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
                 &fmt::route_error(&cfg.language, &agent, previous.as_ref().and_then(|s|s.agent_session.as_deref()).unwrap_or(""), &body,
                     "AGENT_NOT_INSTALLED", text(&cfg.language,"本机未找到 Agent 命令。","The Agent CLI was not found on this machine."),
-                    text(&cfg.language,"安装或配置 Agent 后，重新发送任务。","Install or configure the Agent, then resend the task.")),&incoming.references)?;
+                    text(&cfg.language,"安装或配置 Agent 后，重新发送任务。","Install or configure the Agent, then resend the task.")),&incoming.references,&incoming.subject)?;
             self.outbox_ready.notify_one(); return Ok("not_installed");
         };
         if !agent::is_available(&executable.to_string_lossy()).await {
@@ -255,7 +260,7 @@ impl Gateway {
                 &incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
                 &fmt::route_error(&cfg.language, &agent, "", &body,
                     "AGENT_UNAVAILABLE", text(&cfg.language,"Agent 命令未通过可用性检查。","The Agent CLI failed its availability check."),
-                    text(&cfg.language,"检查本机 Agent 配置后，重新发送任务。","Check the local Agent configuration, then resend the task.")),&incoming.references)?;
+                    text(&cfg.language,"检查本机 Agent 配置后，重新发送任务。","Check the local Agent configuration, then resend the task.")),&incoming.references,&incoming.subject)?;
             self.outbox_ready.notify_one(); return Ok("unavailable_runner");
         }
         }
@@ -263,7 +268,7 @@ impl Gateway {
             self.database.queue_route_error(&incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
                 &fmt::route_error(&cfg.language, &agent, "", &body,
                     "SESSION_MISSING", text(&cfg.language,"原报告缺少 Agent 会话 ID，无法续接。","The original report has no Agent session ID and cannot be resumed."),
-                    text(&cfg.language,"请在原应用继续，或使用 Agent 前缀发起新任务。","Continue in the original application or send a new task with an Agent prefix.")),&incoming.references)?;
+                    text(&cfg.language,"请在原应用继续，或使用 Agent 前缀发起新任务。","Continue in the original application or send a new task with an Agent prefix.")),&incoming.references,&incoming.subject)?;
             self.outbox_ready.notify_one();
             return Ok("missing_session");
         }
@@ -347,12 +352,13 @@ impl Gateway {
         self.database.finish(&job.id, success, &report)?;
         // Refresh the native session ID learned while running.
         let session = self.database.session(&job.session_id)?;
-        let summary = "";
-        let body = fmt::task_report(&cfg.language, &session, &job.id, summary,
+        let seconds=started.elapsed().as_secs();
+        let duration=if cfg.language=="zh-CN"{format!("耗时 {seconds} 秒")}else{format!("Elapsed {seconds}s")};
+        let body = fmt::task_report(&cfg.language, &session, &job.id, &duration,
             if success { text(&cfg.language,"完成","Completed") } else { text(&cfg.language,"失败","Failed") },
-            &[(text(&cfg.language,"结果 / 原因","Result / reason"), &fmt::excerpt(&report,fmt::RESULT_LIMIT,&cfg.language))],
+            &[(if success {text(&cfg.language,"结果","Result")}else{text(&cfg.language,"失败原因","Reason")}, &fmt::excerpt(&report,fmt::RESULT_LIMIT,&cfg.language))],
             "");
-        self.database.queue_reply(&job.session_id, &cfg.mail.address, &body, "result", &cfg.language)?;
+        self.database.queue_completed_reply(&job.id,&job.session_id, &cfg.mail.address, &body, &cfg.language)?;
         self.outbox_ready.notify_one();
         Ok(())
     }
@@ -464,6 +470,8 @@ mod mail_regression_tests {
         gateway.database.queue_progress_reply(&job.id,&job.session_id,&cfg.mail.address,"twenty","en").unwrap();
         let rows=gateway.database.pending_outbox(true).unwrap();
         assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].subject,"Re: Task");
+        assert_eq!(rows[0].in_reply_to,"<progress@test>");
         assert!(rows[0].body.contains("twenty"));
         assert!(!gateway.database.progress_is_current(&first.id).unwrap());
         assert_eq!(s.last_mid,gateway.database.session(&job.session_id).unwrap().last_mid);
