@@ -249,6 +249,21 @@ impl Gateway {
                 return Ok("owner_mismatch");
             }
         }
+        // Parse metadata only from the fresh leading body, not quoted or
+        // forwarded instructions, and never pass the field into the model.
+        let (explicit, cwd_parse_error) = match workspace::parse_cwd_directive(&body) {
+            Ok((path, clean)) => {
+                let path=path.map(str::to_owned);
+                let clean=clean.to_owned();
+                if path.is_some() && clean.trim_start().starts_with("EMA-Device:") {
+                    // A target marker must come first; never ignore a late target.
+                    return Ok("wrong_device");
+                }
+                body=clean;
+                (path,None)
+            }
+            Err(problem)=>(None,Some(problem)),
+        };
         let (agent,project,prompt) = if let Some(ref session)=previous {
             (session.agent.clone(),session.project.clone(),body.clone())
         } else if let Some(ref report)=hook {
@@ -257,6 +272,43 @@ impl Gateway {
         } else {
             let Some(decision)=router::route(cfg,&incoming.subject,&body) else { return Ok("ordinary"); };
             (decision.agent,decision.project,decision.task)
+        };
+        // An explicit path replaces heuristic matching entirely. A reply to
+        // an existing native session can confirm its path but cannot change it.
+        let explicit_path = (|| -> std::result::Result<Option<String>,workspace::CwdProblem> {
+            use workspace::CwdProblem;
+            if let Some(problem)=cwd_parse_error {return Err(problem);}
+            let Some(raw)=explicit.as_deref() else {return Ok(None);};
+            if agent=="alma" {return Err(CwdProblem::Unsupported);}
+            let pinned=if let Some(s)=previous.as_ref() {
+                if let Some(cwd)=s.cwd.as_ref() {Some(cwd.clone())}
+                else if s.project!="_agent_memory" {
+                    Some(cfg.project(&s.project).map_err(|_|CwdProblem::SessionMismatch)?.to_string_lossy().into_owned())
+                } else if s.agent_session.is_some() {return Err(CwdProblem::SessionMismatch);}
+                else {None}
+            } else if let Some(report)=hook.as_ref() {
+                Some(report.cwd.clone().ok_or(CwdProblem::SessionMismatch)?)
+            } else {None};
+            workspace::explicit_cwd(cfg,raw,pinned.as_deref()).map(Some)
+        })();
+        let explicit_path=match explicit_path {
+            Ok(path)=>path,
+            Err(problem)=>{
+                use workspace::CwdProblem;
+                let (code,reason)=match problem {
+                    CwdProblem::Invalid=>("CWD_INVALID",text(&cfg.language,"工作目录格式错误：请使用唯一的绝对路径。","Invalid working directory: specify one absolute path.")),
+                    CwdProblem::NotFound=>("CWD_NOT_FOUND",text(&cfg.language,"指定的工作目录不存在或不是目录。","The specified working directory does not exist or is not a directory.")),
+                    CwdProblem::NotAllowed=>("CWD_NOT_ALLOWED",text(&cfg.language,"指定目录不在允许的项目范围内。","The directory is outside the allowed project roots.")),
+                    CwdProblem::SessionMismatch=>("CWD_SESSION_MISMATCH",text(&cfg.language,"不能改变原会话工作目录；请发一封新任务邮件。","Cannot change the existing session directory; send a new task.")),
+                    CwdProblem::Unsupported=>("CWD_UNSUPPORTED",text(&cfg.language,"此 Agent 暂不支持显式工作目录。","This Agent does not support an explicit working directory.")),
+                };
+                self.database.queue_route_error(
+                    &incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
+                    &fmt::route_error(&cfg.language,&agent,"",&body,code,reason,
+                        text(&cfg.language,"请核对目录后重新发送。","Check the directory before resending.")),&incoming.references,&incoming.subject)?;
+                self.outbox_ready.notify_one();
+                return Ok("invalid_directory");
+            }
         };
         // Every configured prefix is routable. There is no static support
         // whitelist: resolution below (executable present on this machine)
@@ -288,7 +340,9 @@ impl Gateway {
             self.outbox_ready.notify_one();
             return Ok("missing_session");
         }
-        let resolution=if agent=="alma" {
+        let resolution=if let Some(path)=explicit_path {
+            workspace::Resolution::Found(path)
+        } else if agent=="alma" {
             workspace::Resolution::Clarify
         } else if let Some(ref session)=previous {
             if let Some(ref cwd)=session.cwd {
@@ -470,6 +524,51 @@ mod mail_regression_tests {
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_directory_pins_task_and_rejects_mismatched_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let (gateway,dir)=gateway();
+        let a=dir.join("first").join("ema");
+        let b=dir.join("second").join("ema");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut cfg=gateway.settings();
+        cfg.language="en".into();
+        cfg.projects=vec![config::Project{alias:"first".into(),path:a.clone()},config::Project{alias:"second".into(),path:b.clone()}];
+        let fake=dir.join("fake-codex");
+        std::fs::write(&fake,"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        cfg.codex_command=fake.to_string_lossy().into_owned();
+
+        let mut mail=incoming(&format!("EMA-Device: {}\n工作目录：{}\nCheck source",gateway.device_id().unwrap(),a.display()));
+        mail.subject="codex inspect ema".into();
+        assert_eq!(gateway.on_message(&cfg,mail.clone()).await.unwrap(),"queued");
+        let page=gateway.database.task_list(&cfg.mail.address,"","all",0).unwrap();
+        assert_eq!(page.rows.len(),1);
+        let detail=gateway.database.task_detail(&cfg.mail.address,&page.rows[0].id).unwrap().unwrap();
+        assert_eq!(detail.task.cwd.as_deref(),Some(a.canonicalize().unwrap().to_str().unwrap()));
+        assert!(!detail.instruction.contains("工作目录："));
+        assert!(!detail.instruction.contains("EMA-Device:"));
+
+        let mut reply=incoming(&format!("EMA-Cwd: {}\nContinue",b.display()));
+        reply.message_id="<cwd-conflicting-reply@test>".into();
+        reply.references=vec![mail.message_id.clone()];
+        reply.subject="Re: codex inspect ema".into();
+        assert_eq!(gateway.on_message(&cfg,reply).await.unwrap(),"invalid_directory");
+        let mut missing=incoming("EMA-Cwd: relative/path\nDo not run");
+        missing.message_id="<cwd-invalid@test>".into();
+        assert_eq!(gateway.on_message(&cfg,missing).await.unwrap(),"invalid_directory");
+        let p=gateway.database.task_list(&cfg.mail.address,"","all",0).unwrap();
+        assert_eq!(p.rows.len(),1);
+        let out=gateway.database.pending_outbox(true).unwrap();
+        assert!(out.iter().any(|m|m.body.contains("CWD_SESSION_MISMATCH")));
+        assert!(out.iter().any(|m|m.body.contains("CWD_INVALID")));
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn task_queries_are_numbered_scoped_and_not_agent_jobs(){
         let (gateway,dir)=gateway();

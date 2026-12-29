@@ -406,7 +406,7 @@ impl Database {
         let session = Session { id: session_id.clone(), owner: owner.into(), agent: agent.into(), project: project.into(),
             cwd: cwd.map(str::to_owned), agent_session: native, subject: subject.into(), root_mid: String::new(), last_mid: String::new() };
         let next = if enqueue { "" }
-            else { text(language, "请直接回复项目名称或项目目录。", "Reply with the project name or working directory.") };
+            else { text(language, "请回复项目名称，或在首行写 工作目录：绝对路径。", "Reply with the project name, or put EMA-Cwd: absolute path on the first line.") };
         let body = fmt::task_report(language, &session, &job_id, text(language, "已收到本次指令。", "Your instruction has been received."), status,
             &[(text(language, "本次指令", "Instruction"), &fmt::excerpt(task, fmt::TASK_LIMIT, language))], next);
         let body=format!("#{display_no} · {body}");
