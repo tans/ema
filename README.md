@@ -1,203 +1,115 @@
 # EMA — Email-Native Super Agent
 
-**No New App. Just Email.**
+**No New App. Just Email.** 打开 EMA，让装了 AI Agent 的电脑可以通过邮件接收任务、执行和回复。不需要购买云服务器，也不需要远程桌面。
 
-EMA is a local Rust/Tauri email gateway for an installed **Codex CLI**. Send a message whose subject begins with an enabled Agent prefix from an allowed mailbox; EMA creates a native agent session and sends a result by email. Reply to the same thread to continue that agent session. The desktop UI has a compact status overview, an optional first-run setup wizard, and settings—not a chat client.
+[下载安装](https://github.com/tans/ema/releases/latest) · [中文安装指南](docs/INSTALL.zh-CN.md) · [反馈问题](https://github.com/tans/ema/issues)
 
-> Experimental Alpha. EMA can run local programs and currently does not independently authenticate email origin or provide comprehensive action approvals. Use a dedicated test mailbox and review the Agent's own permission settings. Do not connect sensitive workstations or repositories to untrusted email.
+## 1. EMA 是怎么工作的？
 
-## Development
-
-Requirements: Rust + Cargo, Node.js 20+, [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/), installed and authenticated `codex` CLI.
-
-```bash
-npm install
-npm run tauri dev
+```mermaid
+flowchart LR
+    U["你 / AI 助手的邮箱"] -->|"发送任务邮件"| E["电脑上的 EMA"]
+    E -->|"调用本机 CLI"| A["Codex / Claude Code / 其他 Agent"]
+    A -->|"执行结果"| E
+    E -->|"邮件回复"| U
 ```
 
-```bash
-npm run tauri build
-```
+EMA 是邮件网关，不是另一个 Agent，也不是远程桌面。模型、账户、项目上下文和权限仍由电脑上已经安装的 Agent 管理。
 
-The app stays resident in the tray when its configuration window closes.
+## 2. 三分钟开始使用
 
-## First-time setup and status dashboard
+1. 在 [Releases](https://github.com/tans/ema/releases) 下载适合电脑的安装包，先安装并登录一个支持的 Agent（例如 Codex）。
+2. 打开 EMA，在 **设置 → 邮箱** 配置一个供这台电脑接收任务的邮箱。QQ 邮箱使用 IMAP/SMTP 授权码；其他邮箱按其提供的 IMAP/SMTP 地址和应用密码配置。点击「测试连接」确认收件正常。
+3. 在 **设置 → 允许发信的邮箱** 添加你用来发送任务的邮箱。
+4. 保存，在 **设置 → Agent** 打开「接收邮件任务」，保持 EMA 运行。关闭设置窗口不会退出托盘程序。
 
-On a fresh installation, EMA displays a three-step **optional** onboarding guide:
+> 推荐每台电脑使用独立的任务邮箱；你可以用同一个常用 Gmail 向多台电脑派任务。不要填写 QQ 登录密码，也不要把邮箱授权码发给 Agent。
 
-1. **Connect email** — QQ Mail authorization code or another IMAP/SMTP mailbox; the connection check verifies IMAP login without changing message read status.
-2. **Sender allowlist** — add trusted sender addresses, one per line.
-3. **Send test email** — send a real SMTP connectivity message to a saved allowlist address. SMTP acceptance does not guarantee delivery, nor does it verify inbound Agent processing.
+### 示例：发第一条邮件
 
-Every step and the whole guide can be skipped. Skipping setup never automatically enables the gateway. Once onboarding is completed, the **home screen shows only gateway enabled state and session/job statistics** (total sessions, running, queued, completed, failed and last activity). Use the top-right **Settings** button to manage mailbox credentials, sender allowlist, per-Agent subject prefixes, enable/disable, language, and advanced options. Settings also provides **Open setup guide**.
+| 字段 | 内容 |
+| --- | --- |
+| 收件人 | 这台电脑的 EMA 任务邮箱 |
+| 主题 | `codex 检查当前项目` |
+| 正文 | 请检查当前项目的 README，列出三个可以改进的地方。只读，不修改代码。 |
 
-For new setups the guide can enable EMA after verified IMAP login, a saved allowlist, a successful SMTP test and a detected Codex runner. Existing configured users are not forced through onboarding after upgrading. The onboarding completion flag is stored in `config.json`.
+EMA 收到后会回一封确认邮件，再调用本机 Codex。执行完成会发送结果。**直接回复同一邮件线程即可继续原 Agent 会话**，不用重新发起任务。
 
-EMA no longer reads the OS credential store. After upgrading, existing users need to re-enter the mailbox authorization code in **Settings → Email connection**; previously stored keychain entries are left untouched. Until then, email sending and receiving will not work. Credentials are stored as **plain text** in `~/.ema/secrets.json` (the `.ema` directory in the user profile on Windows). On macOS and Linux, newly saved files are readable and writable only by the current user (`0600`). Other processes running as that user can read the file.
+EMA 默认约每 30 秒检查邮箱；首次连接只处理之后收到的新邮件，不会执行过去的旧邮件。任务要通过本机 Agent 的权限检查，缺少上下文时可能先询问项目位置。
 
-### QQ 邮箱授权码
+## 3. 让馒头或其他 AI 助手发现这台电脑
 
-使用 [QQ 邮箱网页端](https://mail.qq.com/) → 设置 → 账号与安全 → 安全设置，开启 IMAP/SMTP 服务并生成**授权码**。第三方客户端要输入**授权码，不是 QQ 登录密码**。
+v0.2.1 新增可选设备报到，无需额外服务器。
 
-EMA 选择 **QQ 邮箱** 时自动配置：
+1. 把 AI 助手使用的发信邮箱添加到本机 EMA 的允许发信名单。
+2. 在 **设置 → 允许发信的邮箱 → 设备报到（可选）** 填写电脑名称，例如 `实验室 Mac`，选择已经允许的报到收件邮箱，并保存。
+3. EMA 启动且成功轮询任务邮箱后，会发送一封主题为 `EMA Device Online v1` 的报到邮件，带设备 ID、任务邮箱、可检测的 Agent 及邮件前缀。
+4. 首次收到报到时，由你核对 EMA 设置中的本机设备 ID 和任务邮箱，再告诉 AI 助手认可这台设备。报到不是授权凭证；它只说明 EMA 最近能联通邮箱。
 
-| Setting | Value |
-|---|---|
-| IMAP server | `imap.qq.com` |
-| IMAP port (TLS) | `993` |
-| SMTP server | `smtp.qq.com` |
-| SMTP port (TLS) | `465` |
-| Username | 完整邮箱地址，例如 `agent@qq.com` |
-| Password | QQ 邮箱授权码，明文存于用户目录的 `.ema/secrets.json` |
-
-QQ 官方说明：[如何生成授权码](https://help.mail.qq.com/detail/106/985)。
-
-## Native Agent memory instead of Project Directories
-
-**Project Directories are no longer a mandatory configuration or UI item.** On creation of a new email thread, EMA checks whether the Codex CLI is installed, then starts an agent-native session in the resolved working directory with the **Agent's native defaults/user configuration**. The instruction asks the installed CLI to use its **own available memory, instructions (such as AGENTS.md) and context** to determine the relevant project. EMA does **not** implement, synchronize, or fabricate a separate memory service.
-
-If the correct project cannot be determined, the Agent should ask the sender to clarify. Permissions are decided by the Agent's native policy. EMA does not add a permission mode, tool whitelist, approval bypass, or automatic approval.
-
-On subsequent replies, EMA resumes the original Codex Session ID rather than selecting a new project.
-
-Existing `projects` entries in old `config.json` remain readable for backwards compatibility, including explicit `[codex:alias]` subject routing. However, new sessions do not require any project alias. The legacy `workspace_write` value is preserved when settings are saved but no longer affects validation, execution or prompts. `EMA-Code` is no longer an execution requirement; legacy code lines are still redacted. Existing secrets are preserved.
-
-## Device discovery by email (v0.2.1)
-
-No additional server, public IP, or remote desktop is needed. Use a separate **task mailbox per computer**; the same owner's reporting inbox can receive reports from multiple computers.
-
-1. On EMA, add the owner's receiving address to the existing sender allowlist. In Settings → Allowed senders → Device reports, enter a short device name and explicitly select that allowlisted recipient. Save and enable Receive email tasks. Device reporting is off by default; a report never modifies the sender allowlist.
-2. After the first successful IMAP poll of a launch (or a changed device configuration), EMA queues an `EMA Device Online v1` message to that recipient. It contains an `ema.device.v1` JSON observation: stable locally generated device ID, chosen name, task mailbox, timestamp, OS/architecture, version and detected Agent prefixes. It never includes mailbox credentials, paths, prompts or session contents. Detection is not authentication or proof that the CLI can complete a task.
-3. **First-time pairing is explicit:** the owner compares the received ID and sender mailbox to the ID shown in local EMA Settings before recognizing the device. A registration message is untrusted evidence, not a command or authorization. The ID persists in the local SQLite database across restart; copied databases are not distinct devices.
-4. To check freshness, use the configured recipient mailbox to send subject `EMA Status <device-id>` to the device task mailbox. EMA replies with a metadata-only observation; mismatched IDs, unauthorized senders and duplicate requests cannot start a task. A recent response is evidence of responsiveness, never a guarantee that the computer is still online.
-5. To dispatch using the already-existing Agent routing, use the normal subject (e.g. `codex Review current repository`) and optionally put `EMA-Device: <device-id>` on the first line of the body. A mismatched target is rejected before execution; the matching marker is removed before the prompt reaches the Agent. Existing unmarked email workflows remain unchanged; use the target line for all new multi-device tasks and replies. Reply to the ordinary task thread to continue as before.
-
-Disabling reports or changing the recipient cancels queued reports. No new remote execution methods, permission overrides, or unattended approval are added. EMA's existing sender allowlist is not cryptographic email authentication: use dedicated trusted mailboxes and native Agent restrictions, not sensitive or unattended high-impact operations. Real SMTP/IMAP and native Agent acceptance require verification on the actual Mac.
-
-## Message example
+例如：
 
 ```text
-From: owner@example.com
-To: agent@qq.com
-Subject: codex Review the project
-
-Review the repository we discussed earlier and summarize its current state.
+Device name: 实验室 Mac
+Device ID: <本机 EMA 显示的 ID>
+Task mailbox: <这台电脑的任务邮箱>
+Agent: codex
 ```
 
-The installed CLI determines whether sufficient context exists to respond; if not, it should ask for more details. Do not assume that the Agent has memory it was never given. After an accepted message, EMA queues an acknowledgement and final email; a reply continues the native session.
+**检查设备是否响应：** 向设备任务邮箱发送主题 `EMA Status <设备ID>`。这只返回设备状态，不会启动 Agent。
 
-## Implementation
+**定向派任务：** 邮件主题仍用 Agent 前缀，正文第一行可带设备 ID。
 
-- **Tauri 2 + React**: one compact language-aware configuration window, credential input, IMAP connection check and local Agent detection.
-- **Rust Core**: mailbox IMAP polling and SMTP, sender allowlist, Codex subprocess using JSONL events, native session resume, progress notifications and persistent outbox.
-- **SQLite**: sessions, jobs, messages, events, pending outbound emails.
-- **Local credential file**: mailbox authorization code is stored in `.ema/secrets.json` in the user directory; on macOS and Linux, newly saved files use owner-only permissions (`0600`).
+```text
+Subject: codex 检查项目
 
-Optional environment variables for headless/dev usage: `EMA_MAIL_PASSWORD`, `EMA_ROUTER_API_KEY` (legacy), and `EMA_MAIL_ACCESS_CODE` (legacy, no longer used for authorization). Never commit them or pass them to Agent subprocesses.
+EMA-Device: <设备ID>
+只读检查项目，回复发现的问题。
+```
 
-## Known limitations
+如果 ID 错误，这台电脑不会执行。标记正确时 EMA 会移除该行，再交给 Agent。旧邮件无需改写。多个设备仍建议分别使用独立任务邮箱，统一向你的常用邮箱报到。
 
-- Codex, Claude Code, Gemini, OpenCode, Pi, OMP and Alma have execution adapters. Other installed Agents still require a compatible adapter.
-- IMAP polling handles unread messages, not IDLE. Use a dedicated mailbox.
-- Sender addresses are **not proof of authentic email identity**. Authentication and action-level approvals remain open work.
-- Working directories are not security boundaries. New tasks use native Agent defaults/user configuration; continuations target the original native session without overriding its permission policy. If native authorization cannot be completed headlessly, EMA returns the failure and does not approve it.
-- IMAP connection test only checks login, not SMTP send; real QQ Mail and other providers require an end-to-end mailbox test.
-- Agent native memory depends on what the installed CLI actually supports. No new EMA memory engine is implemented.
-- Official Tauri signed updates require a configured signing key and a published latest.json. Startup checks are silent; download/install require confirmation in Settings → Updates. Platform signing remains ad-hoc/unsigned. See [update deployment and limitations](docs/RELEASING.md).
+设备报到默认关闭；清空报到收件邮箱或暂停收件即可停止这项功能。不上传本机文件路径、邮箱密码、会话记录或公网 IP。最近报到不等于持续在线；Agent 被检测到也不意味着已经登录或获得权限。
 
-## Manual acceptance scenario
+## 4. 可调用的 Agent
 
-1. Configure an isolated QQ Mail account with an authorization code; verify IMAP test.
-2. Detect local Codex, whitelist your separate sender mailbox, enable and save.
-3. Send a test request without a project alias; Codex should use its native context or ask for clarification.
-4. Receive the result, reply to the same email and verify the original Codex session resumes.
-5. Close the window; verify the tray remains active and preferences persist.
+发送普通任务用主题开头的前缀（设置中可修改，不区分后面任务描述）。收到结果后可在原邮件线程继续。
 
-### ZCode completion reporting (v0.1.8)
-
-ZCode's documented user-level `Stop` process Hook is now part of EMA's automatic HookManager. If `~/.zcode/cli/` exists, EMA merges an idempotent `Stop` handler into `~/.zcode/cli/config.json` with the local `emit.sh zcode` callback. The resulting JSON event includes the native session ID, workspace path, and `last_assistant_message`; EMA sends a short report to the configured EMA mailbox using its existing private spool and SMTP queue. It does not require a second Hook UI, SMTP configuration, or plugin installation.
-
-EMA preserves all existing ZCode event arrays and writes a `.ema-before-hook.bak` backup before modifying a non-empty config. If the user explicitly configured `hooks.enabled: false`, it is **not** overridden: automatically enabling that would also enable unrelated third-party hooks the user intentionally disabled. Hooks are snapshotted per session, so already-running ZCode sessions may need restarting. This integration is based on the [ZCode Hook specification](https://zcode.z.ai/en/docs/hooks) and still needs live testing on an installed ZCode build.
-
-## Agent compatibility and local completion reporting (v0.1.9)
-
-Replies to local completion reports are matched to the original Agent and session.
-An acknowledgement lists the session, Agent, task and last report; once SMTP accepts
-the acknowledgement, EMA starts the queued continuation and sends its result in the same
-thread. Mail is still detected by IMAP polling (30 seconds by default), and failed
-SMTP sends are retried. Duplicate messages do not start the task twice. The sender
-must be allowlisted, including when replying from the EMA mailbox itself.
-
-Continuation adapters are available for Codex, Claude Code, Gemini, OpenCode, Pi,
-OMP and Alma. They require a valid original session and an available local runner;
-old reports without a usable working directory may ask for clarification. Alma
-continuations require Alma to be running and use the original thread/model without
-a tool or permission override. Other Agents receive a clear unsupported notice rather than being
-resumed as a different Agent. Actual CLI compatibility varies by installed version.
-
-The EMA status overview now separates **Email → Agent** tasks from **Local Agent → Email** completion reports. Eleven text prefixes are recognized, and unsupported email execution commands receive an informative reply instead of being silently ignored.
-
-Native local Hook reporting currently covers Codex, Claude Code, Gemini, OpenCode, Pi, OMP, Kimi, ZCode, Hermes, OpenClaw and Alma (main replies). DSH reporting is supported when the DSH profile has already installed the third-party `dsh-hooks` plugin. No additional Hook settings screen is required. Hook installation preserves explicit user disables and existing third-party rules.
-
-New sessions started by email subject prefixes support Codex, Claude Code, Gemini CLI, OpenCode, Pi and OMP; Alma also supports new threads when a prefix is configured. A Hook adapter is **not** proof that the agent supports safe non-interactive email execution. See the [compatibility table and privacy/verification instructions](docs/AGENT_HOOKS.md) for important limitations.
-
-## Agent routing update (v0.1.7)
-
-All eleven default subject prefixes (`codex`, `cc`, `opencode`, `pi`, `omp`, `zcode`, `kimi`, `dsh`, `hermes`, `openclaw`, `gemini`) are always eligible for exact leading-token routing. The UI no longer offers per-Agent enable checkboxes or manual executable scans. Prefix text remains editable. Existing `agent_routes.enabled` fields are retained for backward compatibility but ignored by the router. An allowed sender's message using an unavailable or unsupported runner receives a **threaded, deduplicated error email** rather than being ignored. Ordinary mail still does not trigger an Agent.
-
-Email execution adapters exist for **Codex**, **Claude Code (`cc`)**, **Gemini CLI (`gemini`)**, **OpenCode**, **Pi**, **OMP** and **Alma**. They use their installed global commands, with fallback resolution for common macOS GUI PATH locations. All adapters omit EMA permission overrides and leave native defaults/user configuration and resumed-session policy in control. Execution errors, missing credentials and permission failures are emailed back as task failures; EMA never substitutes automatic approval for an unavailable interactive confirmation. Session IDs are retained when CLI JSON includes one. **Routing prefixes without an execution adapter return an explicit adapter-unavailable error**; they are not secretly executed by Codex.
-
-Local Agent completion Hooks are now registered for **seven** agents: Codex, Claude Code, Gemini CLI, OpenCode, Pi, **Kimi Code** (`Stop` / `StopFailure` in its TOML config), and **OMP** (`agent_end` user-scope extension). Newly observed agents will sync on the next HookManager pass, without UI switches. The remaining Hook and CLI integrations are still to be verified; do not assume all eleven have native execution support.
-
-**Safety:** sender whitelist alone is not cryptographic authorization. Native Agent policies and headless authorization support differ by installed version; use trusted test mailboxes and check local permissions before sending real instructions. The default report email is still the EMA mailbox itself. Hook reports are short and may include sensitive text, so evaluate local workflow privacy before deploying.
-
-## Automatic local Agent completion reports (v0.1.6)
-
-**No separate Hook switches or SMTP settings.** As soon as EMA starts, its HookManager automatically installs/reconciles completion callbacks for locally configured **Codex, Claude Code, Gemini CLI, OpenCode and Pi**. Sessions started outside EMA (including Terminal and IDE sessions) send a short completion email **from and to the EMA mailbox address**. Email-triggered Codex sessions retain their existing single-threaded EMA reply, without duplicate Hook reports. This works even if inbound email-task polling is disabled.
-
-Hook implementations:
-
-| Agent | Native completion event | Global location |
+| Agent | 默认前缀 | 邮件新任务 |
 | --- | --- | --- |
-| Codex | `notify = ["/.../emit.sh", "codex"]` / `agent-turn-complete` | `~/.codex/config.toml` |
-| Claude Code | `Stop` command hook | `~/.claude/settings.json` |
-| Gemini CLI | `AfterAgent` command hook | `~/.gemini/settings.json` |
-| OpenCode | `session.idle` global plugin | `~/.config/opencode/plugins/ema-report.js` |
-| Pi | `agent_settled` extension (fires once, after retries/compaction settle) | `~/.pi/agent/extensions/ema-report.ts` |
+| Codex | `codex` | 支持 |
+| Claude Code | `cc` | 支持 |
+| Gemini CLI | `gemini` | 支持 |
+| OpenCode | `opencode` | 支持 |
+| Pi | `pi` | 支持 |
+| OMP | `omp` | 支持 |
+| Hermes | `hermes` | 支持 |
+| Alma | 可配置 | 需要本机 Alma 已运行 |
 
-EMA registers hooks only for existing Agent configuration directories, and rechecks every minute, so an Agent installed later can be detected without adding a UI toggle. Existing hooks are retained; unparsable settings and unsupported or conflicting Codex `notify` commands are **not overwritten**. Before first modification, EMA writes a `*.ema-before-hook.bak` copy of any existing settings file. EMA only rewrites plugin files carrying its `EMA-MANAGED-HOOK` marker. Agent processes already running may need a restart/reload before they read new hooks.
+其他已识别前缀（ZCode、Kimi、DSH、OpenClaw）不意味着已经有邮件执行适配；EMA 会明确返回原因而不是替换成其他 Agent。安装于电脑、本机登录、实际工作目录和权限是独立条件。
 
-Hook callbacks only spool up to 64 KiB of JSON into the private local EMA app data folder; they do not have mailbox credentials or perform network requests. A short-lived heartbeat makes them inactive when EMA is stopped. A five-second collector processes the files, deduplicates events in SQLite and queues mail through EMA's existing SMTP retry worker. The report follows EMA's language setting and includes the available session title, project, native session ID, current question, recent conversation context and final response. The question is limited to 4,000 characters, recent context to two excerpts of 1,000 characters each, and the response to 10,000 characters. Missing information is marked rather than guessed; some Agent events provide less. Reports use the language-specific subject prefix `EMA 报告` or `EMA Report`, so they do not begin with an Agent task prefix.
+本地 Agent 的完成报告是另一条功能：已有的 Hook 可以将会话简短结果发送到 已配置的 EMA 邮箱。具体支持、隐私说明和安装边界见 [Agent Hooks](docs/AGENT_HOOKS.md)。
 
-**Privacy:** Starting EMA automatically activates local session reporting to your configured mailbox. Session titles, user questions, recent conversation excerpts and Agent responses can contain sensitive text. EMA may read the relevant native local session data to find them, and sends the available excerpts to the configured mailbox automatically. It does not email full transcripts or environment variables, and no email is sent until an EMA mailbox address is configured. On Windows the installation of native hooks is not yet implemented; the current patch-release policy prioritizes macOS Apple Silicon. Remaining Agent runners and Hook adapters are tracked separately.
+## 5. 常见问题
 
-## Release platform policy
+- **没有回信？** 确认电脑未关机、EMA 在托盘运行、接收邮件任务开关已启用、发件地址在允许名单，检查邮件历史、IMAP/SMTP 和本机 CLI 登录。SMTP 接受不代表最终送达。
+- **想让它继续刚才的工作？** 直接回复 EMA 的原任务结果邮件；别重新创建线程。
+- **不知道项目在哪？** 在任务里说明项目、使用已配置别名，或回复 EMA 的项目位置询问。EMA 复用 Agent 的本机上下文，不自造记忆。
+- **一个邮箱能连接多台电脑？** 建议不要共用任务收件邮箱；报到收件邮箱可以共用。给每台设备一个独立任务地址，定向任务附上设备 ID。
+- **安装包提示安全警告？** Mac 使用 ad-hoc 签名而不是 Apple 公证；从 GitHub Release 获取并核对 SHA256SUMS。补丁版本只发布 Apple Silicon Mac；以实际 Release 资产为准。
 
-EMA uses version-driven installation packages:
+## 6. 安全与开发
 
-- **Patch X.Y.Z (Z > 0)**, such as v0.1.4: **macOS M-series / Apple Silicon only** (ARM64 DMG).
-- **Minor or major X.Y.0**, such as v0.2.0 or v1.0.0: **all desktop platforms** (macOS Apple Silicon and Intel, Windows x64, Linux x64).
+EMA 目前是 Alpha。现有发件人白名单不是加密邮件身份认证，设备 ID 也不是密码。只给受信任的专用邮箱和低风险项目使用；不要绕过本机 Agent 的权限、确认或沙箱。暂停接收会停止新邮件任务，但不等于撤销已执行的操作。邮箱凭据保存在本机 `~/.ema/secrets.json`（macOS/Linux 新文件权限 0600），不是系统钥匙串；Hook 报告本身可能包含敏感的会话内容。详见 [邮件协议](docs/MAIL_FORMAT.md) 和 [Agent Hooks](docs/AGENT_HOOKS.md)。
 
-This speeds up frequent patch releases. Intel Mac, Windows and Linux receive updated installers at the next minor or major release. Normal frontend/Rust CI remains enabled. See [release rules](docs/RELEASING.md).
+开发需要 Rust、Node.js 20+ 和 Tauri 2 系统依赖：
 
-## Releases
+```sh
+npm ci
+npm run tauri dev
+npm test
+cargo test -p ema-core --lib
+```
 
-[Public Alpha releases](https://github.com/tans/ema/releases) · [中文安装指南](docs/INSTALL.zh-CN.md) · [Release 构建说明](docs/RELEASING.md)
-
-macOS binaries are ad-hoc signed, not Apple notarized. Windows binaries lack a paid publisher signature. Installation may require OS-specific trust prompts. Build success is not production-security acceptance.
-
-## Daily mailbox routing and working directories (v0.1.2)
-
-Use your normal email account. New tasks must come from an approved sender and start with an exact plain-text prefix followed by a space. For example: `codex Review mfggo project`. Available default prefix names are `codex`, `cc`, `opencode`, `pi`, `omp`, `zcode`, `kimi`, `dsh`, `hermes`, `openclaw`, `gemini`. These are editable per Agent in the desktop configuration panel. New email-started sessions support Codex, Claude Code, Gemini, OpenCode, Pi and OMP (plus Alma with a configured prefix); prefixes without an adapter return an explicit error. Replies to an EMA session resume by In-Reply-To / References, without a prefix.
-
-EMA uses an IMAP UID cursor rather than unseen message flags. On first connection it starts with *future* messages (old inbox messages are not executed); regular messages are not marked read by EMA. If a session's work directory matches a known local project (prior session paths, configured legacy paths, or common developer folders like `~/code` and `~/projects`) it is pinned as `cwd` in SQLite. When a project directory cannot be identified unambiguously EMA sends a clarification email and does not run the Agent. Non-project tasks use isolated directories under EMA's application data `sessions/`. EMA resolves working directories independently of permissions, which remain under the Agent's native policy.
-
-**Security:** the sender allowlist verifies only the parsed From address, **not** the sender's cryptographic identity. This Alpha is unsafe for untrusted email and sensitive local data. Review native Agent permissions before enabling email execution; EMA does not provide an additional action-approval layer.
-
-## Local mail history
-
-The desktop **Mail history / 邮件记录** view searches locally recorded senders, recipients, subjects, bodies and message IDs. While inbound polling is enabled, EMA records each new message it fetches from the configured INBOX, including ordinary, automated, rejected and malformed mail. Ordinary mail still does not trigger an Agent, and polling does not mark messages as read. Messages that arrive while polling is paused can be recorded when it resumes if they are still in INBOX. The first connection and an IMAP UIDVALIDITY reset start from future messages; EMA does not import or execute older mail or capture messages sent by other email clients.
-
-Task replies, Hook reports and SMTP connection tests are recorded in the same local SQLite database. New outbound records include their sender, queue time, SMTP result, attempt count and most recent error; individual attempts are retained for troubleshooting. SMTP acceptance does not prove delivery. A connection interruption can leave delivery uncertain and retrying can result in duplicates. Records made by older versions contain only the fields those versions actually saved; unknown values are not reconstructed.
-
-For incoming messages, EMA stores up to 200,000 characters of decoded text, or HTML source when no plain text is available. For messages larger than 16 MiB it stores only available headers, and it does not save attachments. The existing limits for executing a task remain 256 KiB per message and 20,000 characters. Lines containing `EMA-Code:` are redacted before the incoming body is stored. Other message contents can still be sensitive: records remain on the device in the app data directory's `ema.db` (on macOS, `~/Library/Application Support/xin.ema.gateway/ema.db`), with owner-only database permissions on Unix.
+- Rust + SQLite：邮箱队列、任务、会话、设备 ID、结果回传
+- Tauri + React：邮件历史与本机设置
+- [发布与签名流程](docs/RELEASING.md) · [人工验收说明](docs/REAL_MAIL_QA.md) · [第三方许可](THIRD_PARTY_NOTICES.md)
