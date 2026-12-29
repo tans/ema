@@ -509,6 +509,13 @@ impl Database {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskPage{rows,running,queued,waiting,completed,failed,interrupted})
     }
+    /// Resolve the stable human task number only within the current mailbox.
+    pub fn task_id_for_number(&self, mailbox: &str, number: i64) -> Result<Option<String>> {
+        if number <= 0 || mailbox.trim().is_empty() { return Ok(None); }
+        let c = self.lock()?;
+        Ok(c.query_row("SELECT id FROM jobs WHERE task_mailbox=?1 AND display_no=?2",
+            params![mailbox.trim().to_ascii_lowercase(), number], |r| r.get(0)).optional()?)
+    }
     pub fn task_detail(&self,mailbox:&str,id:&str)->Result<Option<TaskDetail>>{
         let c=self.lock()?;
         let scope=mailbox.trim().to_ascii_lowercase();

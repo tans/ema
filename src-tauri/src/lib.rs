@@ -169,8 +169,14 @@ pub fn run() {
         .manage(UpdateGate::default())
         .setup(|app| {
             let dir=app.path().app_data_dir()?;
-            let gateway=Gateway::open(dir)?;
+            let gateway=Gateway::open(dir.clone())?;
             app.manage(gateway.clone());
+            let cli_gateway = gateway.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = ema_core::local_cli::serve(cli_gateway, dir).await {
+                    tracing::warn!("local CLI unavailable: {e}");
+                }
+            });
             tauri::async_runtime::spawn(gateway.run());
             let open=tauri::menu::MenuItem::with_id(app,"open","Open Settings",true,None::<&str>)?;
             let exit=tauri::menu::MenuItem::with_id(app,"quit","Quit EMA",true,None::<&str>)?;

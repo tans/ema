@@ -10,6 +10,7 @@ pub mod hooks;
 #[cfg(unix)]
 pub mod hooks_alma;
 pub mod cli;
+pub mod local_cli;
 pub mod router;
 pub mod workspace;
 pub mod alma;
@@ -30,12 +31,13 @@ pub struct Gateway {
     mail_poll_lock: tokio::sync::Mutex<()>,
     activity: Arc<tokio::sync::RwLock<()>>,
     reported: std::sync::Mutex<Option<String>>,
+    last_mail_poll: std::sync::Mutex<Option<(String,i64)>>,
 }
 impl Gateway {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
         let cfg = Settings::read(&dir)?;
         let db = Arc::new(Database::open(&dir.join("ema.db"))?);
-        Ok(Arc::new(Self { dir, database: db, settings: RwLock::new(cfg), outbox_ready: tokio::sync::Notify::new(), mail_poll_lock: tokio::sync::Mutex::new(()), activity: Arc::new(tokio::sync::RwLock::new(())), reported: std::sync::Mutex::new(None) }))
+        Ok(Arc::new(Self { dir, database: db, settings: RwLock::new(cfg), outbox_ready: tokio::sync::Notify::new(), mail_poll_lock: tokio::sync::Mutex::new(()), activity: Arc::new(tokio::sync::RwLock::new(())), reported: std::sync::Mutex::new(None), last_mail_poll: std::sync::Mutex::new(None) }))
     }
     /// Every operation that can receive, send or execute mail holds a shared guard.
     pub fn begin_activity(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -64,6 +66,9 @@ impl Gateway {
     }
     pub fn device_id(&self)->Result<String>{self.database.device_id()}
     pub fn stats(&self) -> Result<Stats> { self.database.stats() }
+    pub fn last_successful_mail_poll(&self, mailbox: &str) -> Option<i64> {
+        self.last_mail_poll.lock().ok().and_then(|v| v.as_ref().filter(|(m,_)| m.eq_ignore_ascii_case(mailbox)).map(|(_,t)| *t))
+    }
     pub async fn run(self: Arc<Self>) {
         let a = self.clone();
         tokio::spawn(async move { a.mail_loop().await; });
@@ -171,6 +176,7 @@ impl Gateway {
         if !failed { self.database.set_cursor(&config.mail.address, watermark.max(fetched_watermark), current_validity)?; }
         anyhow::ensure!(!failed, "{}", text(&config.language,
             "部分邮件处理失败，将在下次收件时重试。", "Some mail could not be processed and will be retried on the next check."));
+        if let Ok(mut seen) = self.last_mail_poll.lock() { *seen = Some((config.mail.address.clone(), chrono::Utc::now().timestamp())); }
         Ok(())
     }
     async fn on_message(&self, cfg: &Settings, incoming: mail::Incoming) -> Result<&'static str> {

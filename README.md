@@ -89,7 +89,22 @@ EMA-Device: <设备ID>
 
 本地 Agent 的完成报告是另一条功能：已有的 Hook 可以将会话简短结果发送到 已配置的 EMA 邮箱。具体支持、隐私说明和安装边界见 [Agent Hooks](docs/AGENT_HOOKS.md)。
 
-## 5. 常见问题
+## 5. 本机 CLI（只读）
+ 
+EMA 桌面端运行时，同一安装包内的 `ema` 命令可让其他本机 Agent 查询工作台，既不发送邮件，也不会开启新的 Agent 或 EMA 实例。macOS 可直接使用 `/Applications/EMA.app/Contents/MacOS/ema`（如安装在其他位置请调整）；Windows 使用安装目录内的 `ema.exe`；Linux 使用包内 `ema`。开发时 `cargo build -p ema-desktop --bin ema`，然后使用 `target/debug/ema`。先启动桌面端；可自愿加入 PATH。
+
+```sh
+ema --version
+ema status --json
+ema agents list --json
+ema tasks list --state active --json
+ema tasks show 12 --json
+ema tasks wait 12 --timeout 120 --json
+```
+
+`--output json` 等同于 `--json`，任务号与工作台和邮件一致；`wait` 只等待、不重试。当前只有只读操作，跨设备仍使用邮件。参见 [CLI Skill](skills/ema-cli/SKILL.md)。
+
+## 6. 常见问题
 
 - **没有回信？** 确认电脑未关机、EMA 在托盘运行、接收邮件任务开关已启用、发件地址在允许名单，检查邮件历史、IMAP/SMTP 和本机 CLI 登录。SMTP 接受不代表最终送达。
 - **想让它继续刚才的工作？** 直接回复 EMA 的原任务结果邮件；别重新创建线程。
@@ -97,7 +112,7 @@ EMA-Device: <设备ID>
 - **一个邮箱能连接多台电脑？** 建议不要共用任务收件邮箱；报到收件邮箱可以共用。给每台设备一个独立任务地址，定向任务附上设备 ID。
 - **安装包提示安全警告？** Mac 使用 ad-hoc 签名而不是 Apple 公证；从 GitHub Release 获取并核对 SHA256SUMS。补丁版本只发布 Apple Silicon Mac；以实际 Release 资产为准。
 
-## 6. 安全与开发
+## 7. 安全与开发
 
 EMA 目前是 Alpha。现有发件人白名单不是加密邮件身份认证，设备 ID 也不是密码。只给受信任的专用邮箱和低风险项目使用；不要绕过本机 Agent 的权限、确认或沙箱。暂停接收会停止新邮件任务，但不等于撤销已执行的操作。邮箱凭据保存在本机 `~/.ema/secrets.json`（macOS/Linux 新文件权限 0600），不是系统钥匙串；Hook 报告本身可能包含敏感的会话内容。详见 [邮件协议](docs/MAIL_FORMAT.md) 和 [Agent Hooks](docs/AGENT_HOOKS.md)。
 
