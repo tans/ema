@@ -47,14 +47,20 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
     drop(stdin);
     let stdout = child.stdout.take().context("missing Codex stdout")?;
     let mut lines = BufReader::new(stdout).lines();
-    let stderr = child.stderr.take().context("missing stderr")?;
+    let mut stderr = child.stderr.take().context("missing stderr")?;
     let stderr_handle = tokio::spawn(async move {
         let mut bytes = Vec::new();
-        let _ = stderr.take(16_384).read_to_end(&mut bytes).await;
+        // Drain the entire pipe so logging cannot break a recovering Codex process.
+        let mut buffer = [0_u8; 4096];
+        while let Ok(n) = stderr.read(&mut buffer).await {
+            if n == 0 { break; }
+            let keep = n.min(16_384usize.saturating_sub(bytes.len()));
+            bytes.extend_from_slice(&buffer[..keep]);
+        }
         String::from_utf8_lossy(&bytes).to_string()
     });
     let mut final_text = String::new();
-    let mut turn_error = None;
+    let mut outcome = TurnOutcome::default();
 
     loop {
         tokio::select! {
@@ -80,10 +86,15 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
                                         item.get("type").and_then(|v|v.as_str()).unwrap_or("item"))?;
                                 }
                             }
-                            if kind == "turn.failed" || kind == "error" {
+                            if matches!(kind, "turn.failed" | "turn.completed" | "error") {
                                 let reason = value.get("error").or_else(|| value.get("message")).unwrap_or(&value);
-                                turn_error = Some(fmt::excerpt(&reason.to_string(), 1000, &config.language));
-                                db.event(&job.id, kind, "Codex turn failed")?;
+                                outcome.observe(kind, fmt::excerpt(&reason.to_string(), 1000, &config.language));
+                                let description = match kind {
+                                    "turn.failed" => "Codex turn failed",
+                                    "turn.completed" => "Codex turn completed",
+                                    _ => "Codex reported an error; awaiting terminal outcome",
+                                };
+                                db.event(&job.id, kind, description)?;
                             }
                         }
                     }
@@ -95,8 +106,130 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
     }
     let exit = child.wait().await?;
     let errors = stderr_handle.await.unwrap_or_default();
-    if let Some(error) = turn_error { anyhow::bail!("Codex failed: {error}"); }
-    if !exit.success() { anyhow::bail!("Codex failed: {}. {}",exit,errors.chars().take(1000).collect::<String>()); }
+    outcome.finish(exit.success(), &exit.to_string(), &errors, !final_text.trim().is_empty())?;
     if final_text.is_empty() { final_text = text(&config.language,"本轮已结束，但未获取最终回复。请检查本地日志。","This round ended without a final response. Check local logs.").into(); }
     Ok(final_text)
+}
+
+
+/// Codex streams generic error events during automatic reconnects. These
+/// are diagnostic until the CLI reaches a terminal outcome and exits.
+#[derive(Default)]
+struct TurnOutcome {
+    completed: bool,
+    failed: bool,
+    last_error: Option<String>,
+}
+impl TurnOutcome {
+    fn observe(&mut self, kind: &str, reason: String) {
+        match kind {
+            "turn.completed" => {
+                self.completed = true;
+                self.failed = false;
+                self.last_error = None;
+            }
+            "turn.failed" => {
+                self.failed = true;
+                self.completed = false;
+                self.last_error = Some(reason);
+            }
+            "error" if !self.failed && !self.completed => {
+                self.last_error = Some(reason);
+            }
+            _ => (),
+        }
+    }
+    fn finish(&self, exit_ok: bool, exit: &str, stderr: &str, has_reply: bool) -> Result<()> {
+        if self.failed || (!self.completed && self.last_error.is_some()) {
+            anyhow::bail!("Codex failed: {}", self.last_error.as_deref().unwrap_or("turn.failed"));
+        }
+        if !exit_ok {
+            anyhow::bail!("Codex failed: {}. {}", exit, stderr.chars().take(1000).collect::<String>());
+        }
+        // A previous CLI may omit the completion marker; a reply plus exit 0
+        // without any error remains compatible. Empty/truncated streams are
+        // never represented as a successful turn without a completion marker.
+        if !self.completed && !has_reply {
+            anyhow::bail!("Codex exited without a completed turn or final response");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TurnOutcome;
+
+    #[test]
+    fn five_reconnect_errors_then_completed_is_success() {
+        let mut o = TurnOutcome::default();
+        for n in 1..=5 {
+            o.observe("error", format!("Reconnecting... {n}/5 (request timed out)"));
+        }
+        o.observe("turn.completed", String::new());
+        assert!(o.finish(true, "0", "", true).is_ok());
+    }
+
+    #[test]
+    fn reconnect_without_completion_fails_even_with_partial_text() {
+        let mut o = TurnOutcome::default();
+        o.observe("error", "Reconnecting... 5/5 (request timed out)".into());
+        assert!(o.finish(true, "0", "", true).unwrap_err().to_string().contains("5/5"));
+    }
+
+    #[test]
+    fn terminal_failure_and_nonzero_exit_remain_failures() {
+        let mut o = TurnOutcome::default();
+        o.observe("turn.failed", "Native approval required".into());
+        o.observe("error", "secondary diagnostic".into());
+        assert!(o.finish(true, "0", "", false).unwrap_err().to_string().contains("Native approval required"));
+        o.observe("turn.completed", String::new());
+        assert!(o.finish(false, "exit 2", "failure", true).is_err());
+        o.observe("turn.failed", "actual error".into());
+        assert!(o.finish(true, "0", "", true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recovered_codex_sends_completed_result_mail() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ema-codex-recovery-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake-codex");
+        let mut script = "#!/bin/sh\n/bin/cat > /dev/null\n".to_string();
+        for n in 1..=5 {
+            script.push_str(&format!("printf '%s\\n' '{{\"type\":\"error\",\"message\":\"Reconnecting... {n}/5 (request timed out)\"}}'\n"));
+        }
+        script.push_str("printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"EMA recovered OK\"}}' '{\"type\":\"turn.completed\"}'\n");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg=crate::config::Settings::default();
+        cfg.mail.address="owner@example.com".into();
+        cfg.allowlist=vec![cfg.mail.address.clone()];
+        cfg.language="en".into();
+        cfg.codex_command=fake.to_string_lossy().into_owned();
+        cfg.write(&dir).unwrap();
+        let gateway=crate::Gateway::open(dir.clone()).unwrap();
+        gateway.database.store_inbound("<reconnect@test>",&cfg.mail.address,None,"codex","_agent_memory",
+            "Task","Hello",Some(dir.to_str().unwrap()),true,&cfg.mail.address,"Hello",None,"en").unwrap();
+        for ack in gateway.database.pending_outbox(true).unwrap() {
+            gateway.database.outbox_result(&ack.id,None,1,true,&cfg.mail.address).unwrap();
+        }
+        gateway.work_once(cfg).await.unwrap();
+        let results=gateway.database.pending_outbox(true).unwrap();
+        assert_eq!(results.len(),1);
+        assert_eq!(results[0].kind,"result");
+        assert!(results[0].body.contains("EMA recovered OK"));
+        assert_eq!(gateway.database.stats().unwrap().completed_jobs,1);
+        assert_eq!(gateway.database.stats().unwrap().failed_jobs,0);
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn empty_truncated_stream_is_not_marked_success() {
+        let o = TurnOutcome::default();
+        assert!(o.finish(true, "0", "", false).is_err());
+        assert!(o.finish(true, "0", "", true).is_ok());
+    }
 }
