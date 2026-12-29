@@ -6,6 +6,7 @@ import "daisyui/components/button.css";
 import "daisyui/components/input.css";
 import "./style.css";
 import MailHistory from "./MailHistory";
+import TaskHistory from "./TaskHistory";
 import ToastHost, { notify } from "./Toast";
 import UpdateSettings, { useAppUpdater } from "./UpdateSettings";
 
@@ -17,7 +18,7 @@ type AgentRoute = { agent: string; prefix: string; enabled: boolean };
 type Settings = {
   language: string; mail: MailSettings;
   router: { base_url: string; model: string }; agent_routes: AgentRoute[];
-  allowlist: string[]; projects: { alias: string; path: string }[];
+  allowlist: string[]; task_query_admins: string[]; projects: { alias: string; path: string }[];
   codex_command: string;
   workspace_write: boolean; // Legacy config only; Agent permissions use native settings.
   poll_seconds: number; progress_minutes: number[];
@@ -33,12 +34,12 @@ const qqMail = (address: string): MailSettings => ({
 const initial: Settings = {
   language: "zh-CN", mail: qqMail(""), router: { base_url: "https://api.openai.com/v1", model: "" },
   agent_routes: agentNames.map(agent => ({ agent, prefix: agent, enabled: true })),
-  allowlist: [], projects: [], codex_command: "codex", workspace_write: false,
+  allowlist: [], task_query_admins: [], projects: [], codex_command: "codex", workspace_write: false,
   poll_seconds: 30, progress_minutes: [5, 20, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
 };
 const labels = {
   "zh-CN": {
-    search: "搜索邮件", refresh: "刷新邮件", settings: "设置", back: "返回邮件", loginMail: "登录邮箱", language: "语言",
+    search: "搜索邮件", taskSearch: "搜索任务号或主题", tasks: "任务", mailLog: "邮件日志", refresh: "刷新邮件", settings: "设置", back: "返回", loginMail: "登录邮箱", language: "语言",
     mailbox: "邮箱", senders: "允许发信的邮箱", agents: "Agent",
     qq: "QQ 邮箱", other: "其他邮箱", address: "邮箱地址", username: "登录用户名",
     imap: "IMAP 服务器", smtp: "SMTP 服务器", port: "端口", auth: "授权码", password: "应用密码",
@@ -58,11 +59,11 @@ const labels = {
     filter: "过滤邮件类型", filterKinds: "显示哪些类型的邮件？", filterHint: "默认隐藏回环和无关邮件。",
     kindLabels: {
       echo: "回环", unrelated: "无关", new_task: "新任务", resume_task: "继续任务", invalid: "已拒绝",
-      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试", device: "设备报到", legacy: "历史"
+      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试", device: "设备报到", query:"查询回信", task_query:"任务查询", legacy: "历史"
     }
   },
   en: {
-    search: "Search mail", refresh: "Refresh mail", settings: "Settings", back: "Back to mail", loginMail: "Connect mailbox", language: "Language",
+    search: "Search mail", taskSearch: "Search task number or subject", tasks: "Tasks", mailLog: "Mail log", refresh: "Refresh mail", settings: "Settings", back: "Back", loginMail: "Connect mailbox", language: "Language",
     mailbox: "Mailbox", senders: "Allowed senders", agents: "Agents",
     qq: "QQ Mail", other: "Other email", address: "Email address", username: "Login username",
     imap: "IMAP server", smtp: "SMTP server", port: "Port", auth: "Authorization code", password: "App password",
@@ -82,20 +83,22 @@ const labels = {
     filter: "Filter mail types", filterKinds: "Which mail types to show?", filterHint: "Echo and unrelated mail are hidden by default.",
     kindLabels: {
       echo: "Echo", unrelated: "Unrelated", new_task: "New task", resume_task: "Resume", invalid: "Rejected",
-      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test", device: "Device report", legacy: "Legacy"
+      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test", device: "Device report", query:"Query response", task_query:"Task query", legacy: "Legacy"
     }
   }
 };
 const normalizeAllowlist = (raw: string) => Array.from(new Set(raw.split(/[\n,]/).map(s => s.trim().toLowerCase()).filter(Boolean)));
 // Mail history kind filter. Echo and unrelated mail are hidden by default.
-const ALL_KINDS = ["echo", "unrelated", "new_task", "resume_task", "invalid", "new_task_ack", "resume_ack", "progress", "result", "error", "hook", "test", "device", "legacy"] as const;
+const ALL_KINDS = ["echo", "unrelated", "new_task", "resume_task", "invalid", "new_task_ack", "resume_ack", "progress", "result", "error", "hook", "test", "device", "query", "task_query", "legacy"] as const;
 const DEFAULT_HIDDEN: Record<string, boolean> = { echo: true, unrelated: true };
 
 export default function App() {
   const [deviceId, setDeviceId] = useState("");
   const [settings, setSettings] = useState(initial);
   const [savedSettings, setSavedSettings] = useState(initial);
-  const [view, setView] = useState<"history" | "settings">("history");
+  const [view, setView] = useState<"tasks" | "history" | "settings">("tasks");
+  const [mainView,setMainView]=useState<"tasks"|"history">("tasks");
+  function navigate(next:"tasks"|"history"){setMainView(next);setView(next);setSearch("");setFilterOpen(false);}
   const [search, setSearch] = useState("");
   const [version, setVersion] = useState(0);
   const [receiving, setReceiving] = useState(false);
@@ -161,7 +164,7 @@ export default function App() {
   function openSettings() { setSettingsTab("mail"); setNotice(""); setView("settings"); }
   function back() {
     setSettings(savedSettings); setAllowlistText(savedSettings.allowlist.join("\n"));
-    setSecret(""); setShowSecret(false); setConnectionOk(false); setNotice(""); setView("history");
+    setSecret(""); setShowSecret(false); setConnectionOk(false); setNotice(""); setView(mainView);
   }
   async function validateConnection() {
     if (!settings.mail.address.trim()) { setNotice(t.missingEmail); return false; }
@@ -186,7 +189,7 @@ export default function App() {
       setMailboxReady(!!next.mail.address.trim() && hasSecret);
       setSettings(next); setSavedSettings(next); setSecret(""); setLoadError("");
       setTestRecipient(next.allowlist[0] ?? "");
-      if (connecting && hasSecret) setView("history");
+      if (connecting && hasSecret) navigate("tasks");
       else setNotice(t.saved);
     } catch (e) { setNotice(`${t.error}: ${e}`); }
     finally { setSaving(false); }
@@ -207,15 +210,15 @@ export default function App() {
       {view === "settings" ? <button type="button" className="btn btn-ghost back-button" disabled={busy} onClick={back}>
         <ArrowLeft size={18} aria-hidden="true"/>{t.back}
       </button> : <div className="brand"><img src="/ema-logo.svg" alt=""/>EMA</div>}
-      {view === "history" && mailboxReady && <label className="header-search"><Search size={14} aria-hidden="true"/>
-        <input className="input input-ghost" type="search" aria-label={t.search} placeholder={t.search} value={search} onChange={e => setSearch(e.target.value)}/>
+      {view !== "settings" && mailboxReady && <label className="header-search"><Search size={14} aria-hidden="true"/>
+        <input className="input input-ghost" type="search" aria-label={view==="tasks"?t.taskSearch:t.search} placeholder={view==="tasks"?t.taskSearch:t.search} value={search} onChange={e => setSearch(e.target.value)}/>
       </label>}
       {view === "settings" ? <select className="language" aria-label={t.language} value={language} disabled={busy}
         onChange={e => patch({ language: e.target.value })}><option value="zh-CN">中文</option><option value="en">English</option></select>
         : <div className="header-actions">
           {mailboxReady && <>
             <button type="button" className="btn btn-ghost btn-square refresh-button" aria-label={receiving ? (language === "zh-CN" ? "正在收件…" : "Receiving…") : t.refresh} title={t.refresh} disabled={receiving} aria-busy={receiving} onClick={receiveMail}><RefreshCw size={15} aria-hidden="true"/></button>
-            <div className="filter-wrap">
+            {view==="history" && <div className="filter-wrap">
               <button type="button" className={"btn btn-ghost btn-square filter-button" + (anyHidden ? " filter-active" : "")}
                 aria-label={t.filter} title={t.filter} aria-expanded={filterOpen}
                 onClick={() => setFilterOpen(open => !open)}><Filter size={15} aria-hidden="true"/></button>
@@ -231,14 +234,17 @@ export default function App() {
                   </label>)}
                 </div>
               </>}
-            </div>
+            </div>}
           </>}
           <button type="button" className="btn btn-ghost btn-square settings-button" aria-label={updateState.version ? `${t.settings} · ${updateLabel} ${updateState.version}` : t.settings} title={updateState.version ? `${updateLabel} ${updateState.version}` : t.settings} onClick={openSettings}>
             <SettingsIcon size={19} aria-hidden="true"/>{updateState.version && <span aria-hidden="true">•</span>}
           </button>
         </div>}
     </header>
-    {view === "history" ? mailboxReady ? <div className="app-content"><MailHistory language={language} search={search} version={version} hiddenKinds={hiddenKinds}/></div>
+    {view !== "settings" ? mailboxReady ? <div className="app-content"><nav className="task-view-nav" aria-label={t.tasks}>
+        <button type="button" className="btn btn-ghost btn-sm" aria-current={view==="tasks"?"page":undefined} onClick={()=>navigate("tasks")}>{t.tasks}</button>
+        <button type="button" className="btn btn-ghost btn-sm" aria-current={view==="history"?"page":undefined} onClick={()=>navigate("history")}>{t.mailLog}</button>
+      </nav>{view==="tasks"?<TaskHistory language={language} search={search} version={version}/>:<MailHistory language={language} search={search} version={version} hiddenKinds={hiddenKinds}/>}</div>
       : <div className="login-gate"><button type="button" className="btn login-button" onClick={openSettings}>{t.loginMail}</button>
       </div>
       : <div className="settings-page">
