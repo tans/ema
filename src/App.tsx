@@ -22,6 +22,7 @@ type Settings = {
   workspace_write: boolean; // Legacy config only; Agent permissions use native settings.
   poll_seconds: number; progress_minutes: number[];
   enabled: boolean; onboarding_completed: boolean;
+  device_name: string; presence_recipient: string;
 };
 type SettingsTab = "mail" | "allowlist" | "agents" | "updates";
 const agentNames = ["codex", "cc", "opencode", "pi", "omp", "zcode", "kimi", "dsh", "hermes", "openclaw", "gemini"];
@@ -33,7 +34,7 @@ const initial: Settings = {
   language: "zh-CN", mail: qqMail(""), router: { base_url: "https://api.openai.com/v1", model: "" },
   agent_routes: agentNames.map(agent => ({ agent, prefix: agent, enabled: true })),
   allowlist: [], projects: [], codex_command: "codex", workspace_write: false,
-  poll_seconds: 30, progress_minutes: [10, 30, 60], enabled: false, onboarding_completed: false
+  poll_seconds: 30, progress_minutes: [10, 30, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
 };
 const labels = {
   "zh-CN": {
@@ -57,7 +58,7 @@ const labels = {
     filter: "过滤邮件类型", filterKinds: "显示哪些类型的邮件？", filterHint: "默认隐藏回环和无关邮件。",
     kindLabels: {
       echo: "回环", unrelated: "无关", new_task: "新任务", resume_task: "继续任务", invalid: "已拒绝",
-      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试", legacy: "历史"
+      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试", device: "设备报到", legacy: "历史"
     }
   },
   en: {
@@ -81,16 +82,17 @@ const labels = {
     filter: "Filter mail types", filterKinds: "Which mail types to show?", filterHint: "Echo and unrelated mail are hidden by default.",
     kindLabels: {
       echo: "Echo", unrelated: "Unrelated", new_task: "New task", resume_task: "Resume", invalid: "Rejected",
-      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test", legacy: "Legacy"
+      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test", device: "Device report", legacy: "Legacy"
     }
   }
 };
 const normalizeAllowlist = (raw: string) => Array.from(new Set(raw.split(/[\n,]/).map(s => s.trim().toLowerCase()).filter(Boolean)));
 // Mail history kind filter. Echo and unrelated mail are hidden by default.
-const ALL_KINDS = ["echo", "unrelated", "new_task", "resume_task", "invalid", "new_task_ack", "resume_ack", "progress", "result", "error", "hook", "test", "legacy"] as const;
+const ALL_KINDS = ["echo", "unrelated", "new_task", "resume_task", "invalid", "new_task_ack", "resume_ack", "progress", "result", "error", "hook", "test", "device", "legacy"] as const;
 const DEFAULT_HIDDEN: Record<string, boolean> = { echo: true, unrelated: true };
 
 export default function App() {
+  const [deviceId, setDeviceId] = useState("");
   const [settings, setSettings] = useState(initial);
   const [savedSettings, setSavedSettings] = useState(initial);
   const [view, setView] = useState<"history" | "settings">("history");
@@ -136,6 +138,7 @@ export default function App() {
   const selected = settings.mail.provider === "qq" ? "qq" : "custom";
 
   useEffect(() => {
+    invoke<string>("get_device_id").then(setDeviceId).catch(() => setDeviceId(""));
     Promise.all([invoke<Settings>("get_settings"), invoke<boolean>("has_mail_secret")])
       .then(([value, hasSecret]) => {
         const resolved = { ...value, mail: value.mail.address || value.mail.imap_host ? value.mail : qqMail("") };
@@ -290,8 +293,16 @@ export default function App() {
           </>}
           {settingsTab === "allowlist" && <>
             <label className="field"><span>{t.senders}</span><textarea rows={5} value={allowlistText} placeholder="you@example.com"
-              onChange={e => { setAllowlistText(e.target.value); patch({ allowlist: normalizeAllowlist(e.target.value) }); }}/></label>
+              onChange={e => { setAllowlistText(e.target.value); const addresses=normalizeAllowlist(e.target.value); patch({ allowlist: addresses, presence_recipient: addresses.includes(settings.presence_recipient)?settings.presence_recipient:"" }); }}/></label>
             <p className="field-hint">{t.senderHelp}</p>
+            <details className="advanced" open={!!settings.presence_recipient}><summary>{language === "zh-CN" ? "设备报到（可选）" : "Device reports (optional)"}</summary>
+              <label className="field"><span>{language === "zh-CN" ? "电脑名称" : "Device name"}</span><input className="input input-ghost" maxLength={64} placeholder="Lab Mac" value={settings.device_name} onChange={e => patch({device_name:e.target.value})}/></label>
+              <label className="field"><span>{language === "zh-CN" ? "报到收件邮箱" : "Report recipient"}</span><select value={settings.presence_recipient} onChange={e => patch({presence_recipient:e.target.value})}>
+                <option value="">{language === "zh-CN" ? "不发送" : "Disabled"}</option>{settings.allowlist.map(address => <option key={address} value={address}>{address}</option>)}
+              </select></label>
+              <label className="field"><span>{language === "zh-CN" ? "本机设备 ID（首次配对时核对）" : "Device ID (verify for initial pairing)"}</span><input className="input input-ghost" readOnly value={deviceId} /></label>
+              <p className="field-hint">{language === "zh-CN" ? "启用收件后，下次成功收件会发送设备名、ID、邮箱和检测到的 Agent；每台电脑使用独立任务邮箱，报到收件邮箱可以共用。报到不授予执行权限，也不能证明持续在线。首次请人工核对本机 ID。" : "After successful mailbox polling, EMA sends its device name, ID, mailbox and detected Agents. Use a dedicated mailbox for each device. Reports do not grant execution permission or prove continuous availability; verify the device ID locally before trusting it."}</p>
+            </details>
           </>}
           {settingsTab === "agents" && <>
             <label className="switch-line"><span>{t.enabled}</span><input type="checkbox" role="switch" checked={settings.enabled}

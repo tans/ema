@@ -62,6 +62,18 @@ On subsequent replies, EMA resumes the original Codex Session ID rather than sel
 
 Existing `projects` entries in old `config.json` remain readable for backwards compatibility, including explicit `[codex:alias]` subject routing. However, new sessions do not require any project alias. The legacy `workspace_write` value is preserved when settings are saved but no longer affects validation, execution or prompts. `EMA-Code` is no longer an execution requirement; legacy code lines are still redacted. Existing secrets are preserved.
 
+## Device discovery by email (v0.2.1)
+
+No additional server, public IP, or remote desktop is needed. Use a separate **task mailbox per computer**; the same owner's reporting inbox can receive reports from multiple computers.
+
+1. On EMA, add the owner's receiving address to the existing sender allowlist. In Settings → Allowed senders → Device reports, enter a short device name and explicitly select that allowlisted recipient. Save and enable Receive email tasks. Device reporting is off by default; a report never modifies the sender allowlist.
+2. After the first successful IMAP poll of a launch (or a changed device configuration), EMA queues an `EMA Device Online v1` message to that recipient. It contains an `ema.device.v1` JSON observation: stable locally generated device ID, chosen name, task mailbox, timestamp, OS/architecture, version and detected Agent prefixes. It never includes mailbox credentials, paths, prompts or session contents. Detection is not authentication or proof that the CLI can complete a task.
+3. **First-time pairing is explicit:** the owner compares the received ID and sender mailbox to the ID shown in local EMA Settings before recognizing the device. A registration message is untrusted evidence, not a command or authorization. The ID persists in the local SQLite database across restart; copied databases are not distinct devices.
+4. To check freshness, use the configured recipient mailbox to send subject `EMA Status <device-id>` to the device task mailbox. EMA replies with a metadata-only observation; mismatched IDs, unauthorized senders and duplicate requests cannot start a task. A recent response is evidence of responsiveness, never a guarantee that the computer is still online.
+5. To dispatch using the already-existing Agent routing, use the normal subject (e.g. `codex Review current repository`) and optionally put `EMA-Device: <device-id>` on the first line of the body. A mismatched target is rejected before execution; the matching marker is removed before the prompt reaches the Agent. Existing unmarked email workflows remain unchanged; use the target line for all new multi-device tasks and replies. Reply to the ordinary task thread to continue as before.
+
+Disabling reports or changing the recipient cancels queued reports. No new remote execution methods, permission overrides, or unattended approval are added. EMA's existing sender allowlist is not cryptographic email authentication: use dedicated trusted mailboxes and native Agent restrictions, not sensitive or unattended high-impact operations. Real SMTP/IMAP and native Agent acceptance require verification on the actual Mac.
+
 ## Message example
 
 ```text

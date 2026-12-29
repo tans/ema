@@ -11,6 +11,7 @@ pub const KINDS: &[&str] = &[
     "error",
     "hook",
     "test",
+    "device",
 ];
 
 pub fn text<'a>(language: &str, zh: &'a str, en: &'a str) -> &'a str {
