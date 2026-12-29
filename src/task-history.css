@@ -31,3 +31,7 @@
 .task-event details summary{cursor:pointer;color:#245cb1;font-size:11px;padding:5px 0}
 .task-event details .history-markdown{padding:5px 0}
 @media(max-width:640px){.task-page .history-layout.reading .history-list{display:none}.task-counts{gap:2px}.task-count{padding:3px 4px}}
+
+/* Fixed-size local Agent badges, with names retained for accessibility. */
+.task-agent-icon{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;vertical-align:middle;margin-right:5px;border-radius:4px;background:#edf0f3;color:#546270;font-size:11px;font-weight:650;line-height:1;flex-shrink:0;letter-spacing:-.4px}
+.task-agent-pi{background:#f4ebff;color:#7752a2;font-size:13px}.task-agent-codex{background:#e8edf1;color:#263947}.task-agent-claude{background:#fceee5;color:#a86436}.task-agent-opencode{background:#e9f1ff;color:#2858a0;font-size:13px}.task-agent-gemini{background:#eaf2ff;color:#345eae}.task-agent-omp{background:#e9f4ed;color:#337451}.task-agent-hermes{background:#f6f1e5;color:#886e33}.task-agent-alma{background:#f0ebf9;color:#74528c}
