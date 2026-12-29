@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use crate::email_format::{self as fmt, text};
-use std::{process::Stdio, sync::Arc, time::{Duration, Instant}};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command};
 use crate::{config::Settings, db::{Database, Job, Session}};
 
@@ -55,14 +55,7 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
     });
     let mut final_text = String::new();
     let mut turn_error = None;
-    let mut last_event = Instant::now();
-    let started = Instant::now();
-    let mut reminders = config.progress_minutes.clone();
-    reminders.sort_unstable();
-    reminders.dedup();
-    let mut next = 0usize;
-    let mut last_hourly = reminders.last().copied().unwrap_or(60);
-    let mut ticker = tokio::time::interval(Duration::from_secs(20));
+
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -70,7 +63,7 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
                     Some(raw) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
                             let kind = value.get("type").and_then(|v|v.as_str()).unwrap_or("event");
-                            last_event = Instant::now();
+                            // The shared task monitor reports elapsed time, not per-tool logs.
                             if kind == "thread.started" {
                                 if let Some(id) = value.get("thread_id").and_then(|v|v.as_str()) {
                                     db.set_agent_session(&session.id, id)?;
@@ -97,28 +90,7 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
                     None => break,
                 }
             }
-            _ = ticker.tick() => {
-                let minutes = started.elapsed().as_secs() / 60;
-                let due = if next < reminders.len() && minutes >= reminders[next] {
-                    next += 1;
-                    true
-                } else if next >= reminders.len() && minutes >= last_hourly + 60 {
-                    last_hourly += 60;
-                    true
-                } else { false };
-                if due {
-                    let quiet = last_event.elapsed().as_secs();
-                    let observed = if quiet > 600 {
-                        format!("{} {}", text(&config.language,"未观察到新活动的分钟数：","Minutes since last activity:"), quiet / 60)
-                    } else { format!("{} {}", text(&config.language,"距最近活动的秒数：","Seconds since last activity:"), quiet) };
-                    let current = db.session(&session.id)?;
-                    let summary = format!("{} {minutes} {}", text(&config.language,"任务已运行","Task has been running for"), text(&config.language,"分钟，Agent 进程仍在运行。","minutes; the Agent process is still running."));
-                    let text = fmt::task_report(&config.language,&current,&job.id,&summary,text(&config.language,"运行中","Running"),
-                        &[(text(&config.language,"观察信息","Observed activity"), &observed)],
-                        "");
-                    db.queue_reply(&session.id, &config.mail.address, &text, "progress", &config.language)?;
-                }
-            }
+
         }
     }
     let exit = child.wait().await?;

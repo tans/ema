@@ -170,6 +170,7 @@ impl Database {
             ("sent_at", "INTEGER"),
             ("last_error", "TEXT NOT NULL DEFAULT ''"),
             ("kind", "TEXT NOT NULL DEFAULT ''"),
+            ("job_id", "TEXT"),
         ] {
             if !outbox_cols.iter().any(|column| column == name) {
                 c.execute(&format!("ALTER TABLE outbox ADD COLUMN {name} {definition}"), [])?;
@@ -197,8 +198,14 @@ impl Database {
         if !jobs_cols.iter().any(|name|name=="ack_outbox_id") {
             c.execute("ALTER TABLE jobs ADD COLUMN ack_outbox_id TEXT",[])?;
         }
+        if !jobs_cols.iter().any(|name|name=="interruption_receipt_pending") {
+            c.execute("ALTER TABLE jobs ADD COLUMN interruption_receipt_pending INTEGER NOT NULL DEFAULT 0",[])?;
+        }
+        // Mark only newly interrupted jobs for a one-time receipt, not historical ones.
         // Never replay an interrupted agent run without human intervention.
-        c.execute("UPDATE jobs SET state='interrupted', completed_at=strftime('%s','now') WHERE state='running'", [])?;
+        c.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1 WHERE state='running'",[])?;
+        // A historical or unsent progress report is not a current observation after restart.
+        c.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND state='queued'", [])?;
         Ok(Self(Mutex::new(c)))
     }
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
@@ -452,8 +459,12 @@ impl Database {
         Ok(())
     }
     pub fn finish(&self, job_id: &str, ok: bool, result: &str) -> Result<()> {
-        self.lock()?.execute("UPDATE jobs SET state=?1,completed_at=strftime('%s','now'),result=?2
+        let mut c=self.lock()?;
+        let tx=c.transaction()?;
+        tx.execute("UPDATE jobs SET state=?1,completed_at=strftime('%s','now'),result=?2
             WHERE id=?3", params![if ok {"completed"} else {"failed"},result,job_id])?;
+        tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND job_id=?1 AND state='queued'",[job_id])?;
+        tx.commit()?;
         Ok(())
     }
     /// Record one failure receipt per incoming Message-ID, even across IMAP retries.
@@ -477,9 +488,43 @@ impl Database {
         Ok(true)
     }
     pub fn queue_reply(&self, session_id: &str, mailbox: &str, body: &str, kind: &str, language: &str) -> Result<()> {
+        self.queue_reply_for_job(session_id,mailbox,body,kind,language,None)
+    }
+    pub fn queue_progress_reply(&self,job_id:&str,session_id:&str,mailbox:&str,body:&str,language:&str)->Result<()> {
+        self.queue_reply_for_job(session_id,mailbox,body,"progress",language,Some(job_id))
+    }
+    pub fn interrupted_jobs(&self,mailbox:&str)->Result<Vec<Job>>{
+        let c=self.lock()?;
+        // An old task must never be reported using a newly switched mailbox.
+        let mut st=c.prepare("SELECT j.id,j.session_id,j.prompt FROM jobs j JOIN outbox a ON a.id=j.ack_outbox_id
+            WHERE j.state='interrupted' AND j.interruption_receipt_pending=1 AND a.sender=?1 AND a.state='sent' ORDER BY j.rowid")?;
+        let rows=st.query_map([mailbox],|r|Ok(Job{id:r.get(0)?,session_id:r.get(1)?,prompt:r.get(2)?}))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+    pub fn queue_interruption_reply(&self,job_id:&str,session_id:&str,mailbox:&str,body:&str,language:&str)->Result<()>{
+        self.queue_reply_for_job(session_id,mailbox,body,"result",language,Some(job_id))
+    }
+    pub fn progress_is_current(&self,outbox_id:&str)->Result<bool>{
+        let c=self.lock()?;
+        let active=c.query_row("SELECT EXISTS(SELECT 1 FROM outbox o JOIN jobs j ON j.id=o.job_id WHERE o.id=?1 AND o.kind='progress' AND o.state='queued' AND j.state='running')",[outbox_id],|r|r.get::<_,bool>(0))?;
+        if !active { c.execute("UPDATE outbox SET state='cancelled' WHERE id=?1 AND kind='progress' AND state='queued'",[outbox_id])?; }
+        Ok(active)
+    }
+    fn queue_reply_for_job(&self, session_id: &str, mailbox: &str, body: &str, kind: &str, language: &str, job_id:Option<&str>) -> Result<()> {
         anyhow::ensure!(fmt::KINDS.contains(&kind), "invalid outbound mail kind: {kind}");
         let mut c = self.lock()?;
         let tx = c.transaction()?;
+        if let Some(job)=job_id {
+            if kind=="progress" {
+                let active=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND session_id=?2 AND state='running')",params![job,session_id],|r|r.get::<_,bool>(0))?;
+                if !active {return Ok(());}
+                // Do not accumulate an SMTP backlog of stale progress updates.
+                tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND job_id=?1 AND state='queued'",[job])?;
+            } else if kind=="result" {
+                // Clearing the pending flag and enqueuing the receipt share the same transaction.
+                if tx.execute("UPDATE jobs SET interruption_receipt_pending=0 WHERE id=?1 AND session_id=?2 AND state='interrupted' AND interruption_receipt_pending=1",params![job,session_id])?==0 {return Ok(());}
+            }
+        }
         let session = tx.query_row(
             "SELECT id,owner,agent,project,agent_session,subject,root_mid,last_mid,cwd FROM sessions WHERE id=?1",
             [session_id], Self::map_session)?;
@@ -489,13 +534,17 @@ impl Database {
             else { format!("{} {}",session.root_mid,session.last_mid) };
         let folder = session.cwd.as_deref().and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str()).unwrap_or("");
         let status = match kind { "progress" => text(language,"进度","Progress"), "result" => text(language,"结果","Result"), other => other };
-        tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,sender,created_at,kind)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,strftime('%s','now'),?9)",
+        tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,sender,created_at,kind,job_id)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,strftime('%s','now'),?9,?10)",
             params![Uuid::new_v4().to_string(),mid,session.owner,fmt::tagged_subject(folder, &session.agent, status),
-                session.last_mid, refs,fmt::envelope(kind,&mid,body),mailbox,kind])?;
+                session.last_mid, refs,fmt::envelope(kind,&mid,body),mailbox,kind,job_id])?;
         tx.execute("INSERT INTO messages(message_id,session_id,direction,created_at)
             VALUES(?1,?2,'out',strftime('%s','now'))",params![mid,session_id])?;
-        tx.execute("UPDATE sessions SET last_mid=?1 WHERE id=?2",params![mid,session_id])?;
+        // A coalesced progress mail may never be sent. Keep final replies anchored
+        // to the last real task/ack, not a cancelled progress message.
+        if kind!="progress" || job_id.is_none(){
+            tx.execute("UPDATE sessions SET last_mid=?1 WHERE id=?2",params![mid,session_id])?;
+        }
         tx.commit()?;
         Ok(())
     }

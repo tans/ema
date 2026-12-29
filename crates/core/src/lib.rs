@@ -13,6 +13,7 @@ pub mod router;
 pub mod workspace;
 pub mod alma;
 pub mod device;
+mod progress;
 
 use anyhow::Result;
 use config::Settings;
@@ -313,9 +314,32 @@ impl Gateway {
     }
     async fn work_once(&self, cfg: Settings) -> Result<()> {
         let _activity = self.begin_activity()?;
+        self.queue_interrupted_receipts(&cfg)?;
         let Some(job) = self.database.claim()? else { return Ok(()); };
         let session = self.database.session(&job.session_id)?;
-        let result = agent::execute(self.database.clone(), cfg.clone(), job.clone(), session.clone()).await;
+        // One timer for every runner. The execution future wins a simultaneous
+        // deadline so an ended job never emits a fresh progress notice.
+        let started=tokio::time::Instant::now();
+        let execution=agent::execute(self.database.clone(),cfg.clone(),job.clone(),session.clone());
+        tokio::pin!(execution);
+        let points=progress::checkpoints(&cfg.progress_minutes);
+        let mut next=progress::next_after(&points,0);
+        let result=loop {
+            let Some(minute)=next else {break execution.as_mut().await;};
+            let deadline=started+Duration::from_secs(minute*60);
+            tokio::select! {
+                biased;
+                result=&mut execution => break result,
+                _=tokio::time::sleep_until(deadline) => {
+                    let elapsed=started.elapsed().as_secs()/60;
+                    if let Err(err)=self.queue_progress(&cfg,&job,elapsed.max(minute)) {
+                        tracing::warn!("progress notification failed: {err:#}");
+                    }
+                    // A suspended computer may miss several thresholds: coalesce them.
+                    next=progress::next_after(&points,elapsed.max(minute));
+                }
+            }
+        };
         let (success, report) = match result {
             Ok(message) => (true, message),
             Err(err) => (false, format!("{err:#}")),
@@ -329,6 +353,30 @@ impl Gateway {
             &[(text(&cfg.language,"结果 / 原因","Result / reason"), &fmt::excerpt(&report,fmt::RESULT_LIMIT,&cfg.language))],
             "");
         self.database.queue_reply(&job.session_id, &cfg.mail.address, &body, "result", &cfg.language)?;
+        self.outbox_ready.notify_one();
+        Ok(())
+    }
+    fn queue_interrupted_receipts(&self,cfg:&Settings)->Result<()>{
+        if !cfg.enabled{return Ok(());}
+        for job in self.database.interrupted_jobs(&cfg.mail.address)? {
+            let session=self.database.session(&job.session_id)?;
+            if !cfg.is_allowed(&session.owner){continue;}
+            let summary=text(&cfg.language,"EMA 上次退出时任务尚未完成。结果未知，未自动重新执行。","EMA exited before this task completed. Result unknown; not restarted automatically.");
+            let body=fmt::task_report(&cfg.language,&session,&job.id,summary,text(&cfg.language,"已中断","Interrupted"),&[],"");
+            self.database.queue_interruption_reply(&job.id,&job.session_id,&cfg.mail.address,&body,&cfg.language)?;
+            self.outbox_ready.notify_one();
+        }
+        Ok(())
+    }
+    fn queue_progress(&self,cfg:&Settings,job:&db::Job,minutes:u64)->Result<()> {
+        let live=self.settings();
+        if !live.enabled || live.mail.address!=cfg.mail.address{return Ok(());}
+        let session=self.database.session(&job.session_id)?;
+        let summary=format!("{} {minutes} {}",text(&cfg.language,"任务已运行","Task has run for"),
+            text(&cfg.language,"分钟，尚未返回最终结果。","minutes; no final result has returned."));
+        let body=fmt::task_report(&cfg.language,&session,&job.id,&summary,text(&cfg.language,"运行中","Running"),
+            &[(text(&cfg.language,"说明","Note"),text(&cfg.language,"EMA 仍在等待 Agent 返回；这不是工具活动或完成的证明。","EMA is still waiting for the Agent; this is not evidence of tool activity or completion."))],"");
+        self.database.queue_progress_reply(&job.id,&job.session_id,&cfg.mail.address,&body,&cfg.language)?;
         self.outbox_ready.notify_one();
         Ok(())
     }
@@ -353,6 +401,7 @@ impl Gateway {
         let pass = config::secret("mail")?;
         for outgoing in pending {
             let live=self.settings();
+            if outgoing.kind=="progress" && (!live.enabled || live.mail.address!=cfg.mail.address || !self.database.progress_is_current(&outgoing.id)?) {continue;}
             if outgoing.kind=="device" && !self.database.device_report_current(
                 &outgoing.id,&live.mail.address,&live.presence_recipient,device::report_enabled(&live))? {continue;}
             // Use current validated settings for device reports; legacy sending is unchanged.
@@ -396,6 +445,40 @@ mod mail_regression_tests {
         mail::Incoming { uid: 1, message_id: "<user-task@example.com>".into(),
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
+    }
+    #[test]
+    fn progress_coalesces_unsent_notices_and_interruption_is_queued_once(){
+        let (gateway,dir)=gateway();
+        let mut cfg=gateway.settings();
+        cfg.enabled=true;
+        cfg.language="en".into();
+        gateway.database.store_inbound("<progress@test>",&cfg.mail.address,None,"pi","_agent_memory",
+            "Task","Read",Some(dir.to_str().unwrap()),true,&cfg.mail.address,"Read",None,"en").unwrap();
+        for ack in gateway.database.pending_outbox(true).unwrap(){
+            gateway.database.outbox_result(&ack.id,None,1,true,&cfg.mail.address).unwrap();
+        }
+        let job=gateway.database.claim().unwrap().unwrap();
+        let s=gateway.database.session(&job.session_id).unwrap();
+        gateway.database.queue_progress_reply(&job.id,&job.session_id,&cfg.mail.address,"five","en").unwrap();
+        let first=gateway.database.pending_outbox(true).unwrap().remove(0);
+        gateway.database.queue_progress_reply(&job.id,&job.session_id,&cfg.mail.address,"twenty","en").unwrap();
+        let rows=gateway.database.pending_outbox(true).unwrap();
+        assert_eq!(rows.len(),1);
+        assert!(rows[0].body.contains("twenty"));
+        assert!(!gateway.database.progress_is_current(&first.id).unwrap());
+        assert_eq!(s.last_mid,gateway.database.session(&job.session_id).unwrap().last_mid);
+        // An interrupted process is never retried. On reopen a single result receipt is queued.
+        drop(gateway);
+        let reopened=Gateway::open(dir.clone()).unwrap();
+        assert!(reopened.database.pending_outbox(true).unwrap().is_empty());
+        reopened.queue_interrupted_receipts(&cfg).unwrap();
+        reopened.queue_interrupted_receipts(&cfg).unwrap();
+        let rows=reopened.database.pending_outbox(true).unwrap();
+        assert_eq!(rows.len(),1);
+        assert!(rows[0].body.contains("Interrupted"));
+        assert!(reopened.database.claim().unwrap().is_none());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn device_hello_status_and_target_guard_do_not_create_jobs() {
