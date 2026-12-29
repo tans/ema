@@ -79,6 +79,39 @@ pub struct Stats {
     pub last_activity: Option<i64>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct TaskSummary {
+    pub id:String, pub number:Option<i64>, pub mailbox:String, pub agent:String,
+    pub subject:String, pub state:String, pub cwd:Option<String>,
+    pub created_at:Option<i64>, pub started_at:Option<i64>, pub completed_at:Option<i64>,
+    pub result_delivery:Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct TaskPage {
+    pub rows:Vec<TaskSummary>, pub running:i64, pub queued:i64, pub waiting:i64,
+    pub completed:i64, pub failed:i64, pub interrupted:i64,
+}
+#[derive(Debug, Serialize)]
+pub struct TaskMailEvent {
+    pub record_id:String, pub kind:String, pub state:String,
+    pub body:String, pub created_at:Option<i64>, pub sent_at:Option<i64>, pub attempts:i64,
+}
+#[derive(Debug, Serialize)]
+pub struct TaskDetail {
+    pub task:TaskSummary, pub instruction:String, pub result:Option<String>,
+    pub reply_record_id:Option<String>, pub mail:Vec<TaskMailEvent>,
+    pub related:Vec<TaskSummary>,
+}
+// Keep UUIDs internal; queries are constrained to the current local mailbox.
+const TASK_COLUMNS:&str="j.id,j.display_no,j.task_mailbox,s.agent,
+    CASE WHEN j.task_subject<>'' THEN j.task_subject ELSE s.subject END,
+    j.state,s.cwd,j.created_at,j.started_at,j.completed_at,
+    (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1)";
+fn map_task(r:&rusqlite::Row<'_>)->rusqlite::Result<TaskSummary>{
+    Ok(TaskSummary{id:r.get(0)?,number:r.get(1)?,mailbox:r.get(2)?,agent:r.get(3)?,
+        subject:r.get(4)?,state:r.get(5)?,cwd:r.get(6)?,created_at:r.get(7)?,
+        started_at:r.get(8)?,completed_at:r.get(9)?,result_delivery:r.get(10)?})
+}
 pub struct Database(pub Mutex<Connection>);
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -447,6 +480,65 @@ impl Database {
         self.lock()?.execute("UPDATE mail_inbox SET status=?4,detail=?5,kind=COALESCE(?6,kind) WHERE mailbox=?1 AND uid_validity=?2 AND uid=?3 AND status IN ('processing','retry')",
             params![mailbox,validity,uid,status,detail,kind])?;
         Ok(())
+    }
+    /// Local task workspace: use job identity, not subject or email threads.
+    /// Unattributed legacy rows remain visible locally but are never remotely queryable.
+    pub fn task_list(&self,mailbox:&str,search:&str,filter:&str,offset:i64)->Result<TaskPage>{
+        let c=self.lock()?;
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let search=search.trim();
+        let number_search=search.strip_prefix('#').unwrap_or(search);
+        let number=number_search.parse::<i64>().ok().filter(|n|*n>0);
+        let (running,queued,waiting,completed,failed,interrupted)=c.query_row("SELECT
+            COUNT(CASE WHEN state='running' THEN 1 END),COUNT(CASE WHEN state='queued' THEN 1 END),
+            COUNT(CASE WHEN state='awaiting_directory' THEN 1 END),COUNT(CASE WHEN state='completed' THEN 1 END),
+            COUNT(CASE WHEN state='failed' THEN 1 END),COUNT(CASE WHEN state='interrupted' THEN 1 END)
+            FROM jobs WHERE task_mailbox=?1 OR task_mailbox=''",[&scope],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+        let sql=format!("SELECT {TASK_COLUMNS} FROM jobs j JOIN sessions s ON s.id=j.session_id
+           WHERE (j.task_mailbox=?1 OR j.task_mailbox='')
+             AND (?2='' OR instr(lower(j.task_subject||' '||s.subject||' '||s.agent),lower(?2))>0 OR j.display_no=?3)
+             AND (?4='all' OR (?4='active' AND j.state IN ('running','queued','awaiting_directory'))
+                  OR (?4='history' AND j.state NOT IN ('running','queued','awaiting_directory'))
+                  OR (?4='failed' AND j.state IN ('failed','interrupted'))
+                  OR j.state=?4)
+           ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'awaiting_directory' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
+              j.created_at IS NULL,j.created_at DESC,j.rowid DESC LIMIT 51 OFFSET ?5");
+        let mut st=c.prepare(&sql)?;
+        let rows=st.query_map(params![scope,search,number,filter,offset.max(0)],map_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(TaskPage{rows,running,queued,waiting,completed,failed,interrupted})
+    }
+    pub fn task_detail(&self,mailbox:&str,id:&str)->Result<Option<TaskDetail>>{
+        let c=self.lock()?;
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let sql=format!("SELECT {TASK_COLUMNS},j.prompt,j.result,j.ack_outbox_id,j.session_id
+           FROM jobs j JOIN sessions s ON s.id=j.session_id
+           WHERE j.id=?1 AND (j.task_mailbox=?2 OR j.task_mailbox='')");
+        let Some((task,instruction,result,ack,session_id))=c.query_row(&sql,params![id,scope],|r|Ok((
+            map_task(r)?,r.get::<_,String>(11)?,r.get::<_,Option<String>>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,String>(14)?
+        ))).optional()? else{return Ok(None);};
+        let mut st=c.prepare("SELECT 'out:'||o.id,o.kind,o.state,o.body,o.created_at,o.sent_at,o.attempts
+           FROM outbox o WHERE (o.id=?1 OR o.job_id=?2) AND o.kind IN ('new_task_ack','resume_ack','progress','result')
+           AND NOT (o.kind='progress' AND o.state='cancelled')
+           ORDER BY o.created_at IS NULL,o.created_at,o.rowid")?;
+        let mail=st.query_map(params![ack,id],|r|Ok(TaskMailEvent{
+            record_id:r.get(0)?,kind:r.get(1)?,state:r.get(2)?,body:r.get(3)?,
+            created_at:r.get(4)?,sent_at:r.get(5)?,attempts:r.get(6)?
+        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Only a verified receipt in the current mailbox is a safe reply anchor.
+        let reply_record_id=if !task.mailbox.is_empty() && task.mailbox==scope {
+            ack.as_ref().and_then(|ack|{
+                mail.iter().find(|m|m.record_id==format!("out:{ack}")).map(|m|m.record_id.clone())
+            })
+        }else{None};
+        let related_sql=format!("SELECT {TASK_COLUMNS} FROM jobs j JOIN sessions s ON s.id=j.session_id
+             WHERE j.session_id=?1 AND j.id<>?2 AND j.task_mailbox=?3
+             ORDER BY j.display_no DESC LIMIT 20");
+        let mut related_st=c.prepare(&related_sql)?;
+        let related=related_st.query_map(params![session_id,id,task.mailbox],map_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(TaskDetail{task,instruction,result,reply_record_id,mail,related}))
     }
     pub fn mail_history(&self, search: &str, offset: i64) -> Result<Vec<MailRecord>> {
         self.mail_records(search, offset, "")

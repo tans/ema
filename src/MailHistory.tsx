@@ -104,7 +104,7 @@ const copy = {
     previous: "上一页", next: "下一页", page: "第", pageEnd: "页", failed: "加载失败，请刷新重试。",
     kinds: {
       echo: "回环", unrelated: "无关", new_task: "新任务", resume_task: "继续任务", invalid: "已拒绝",
-      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试"
+      new_task_ack: "新任务回执", resume_ack: "继续回执", progress: "进度", result: "结果", error: "错误", hook: "Hook", test: "测试", query:"查询回信",task_query:"任务查询",device:"设备报到"
     }, legacyKind: "历史邮件",
     notes: {
       local_reply: "从 EMA 内提交的会话指令；回执和结果通过邮件返回。",
@@ -124,7 +124,7 @@ const copy = {
     previous: "Previous", next: "Next", page: "Page", pageEnd: "", failed: "Could not load history. Refresh to retry.",
     kinds: {
       echo: "Echo", unrelated: "Unrelated", new_task: "New task", resume_task: "Resume", invalid: "Rejected",
-      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test"
+      new_task_ack: "Task ack", resume_ack: "Resume ack", progress: "Progress", result: "Result", error: "Error", hook: "Hook", test: "Test", query:"Query response",task_query:"Task query",device:"Device report"
     }, legacyKind: "Legacy",
     notes: {
       local_reply: "Conversation instruction submitted in EMA. Acknowledgment and results arrive by email.",
@@ -167,7 +167,7 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
 
     const note = (key: string) => t.notes[key as keyof typeof t.notes] ?? "";
   const filteredRows = rows.filter(mail => !hiddenKinds[mail.kind]);
-  const displayBody = (body: string) => body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i, "");
+  const displayBody = (body: string) => body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i, "").replace(/\r?\n\r?\n------\r?\nEMA-Message: v=1;[^\r\n]*\s*$/, "");
   const selectedMail = filteredRows.slice(0, 50).find(item => item.id === selected);
   const selectedBody = selectedMail
     ? htmlToMarkdown(displayBody(selectedMail.body))

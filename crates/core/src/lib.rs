@@ -519,6 +519,38 @@ mod mail_regression_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn task_workspace_groups_by_job_and_keeps_mailbox_scope(){
+        let (gateway,dir)=gateway();
+        let db=&gateway.database;
+        let owner="owner@example.com";
+        let session_id=db.store_inbound("<ui-first@test>",owner,None,"pi","_agent_memory","pi Same",
+           "First prompt",Some(dir.to_str().unwrap()),true,owner,"First prompt",None,"en").unwrap().unwrap();
+        let session=db.session(&session_id).unwrap();
+        db.store_inbound("<ui-next@test>",owner,Some(&session),"pi","_agent_memory","Re: pi Same",
+           "Second prompt",Some(dir.to_str().unwrap()),true,owner,"Second prompt",None,"en").unwrap();
+        db.store_inbound("<ui-other@test>",owner,None,"codex","_agent_memory","pi Same",
+           "Other mailbox",Some(dir.to_str().unwrap()),true,"other@example.com","Other mailbox",None,"en").unwrap();
+        for ack in db.pending_outbox(true).unwrap(){db.outbox_result(&ack.id,None,0,true,owner).unwrap();}
+        let job=db.claim().unwrap().unwrap();
+        db.queue_progress_reply(&job.id,&job.session_id,owner,"Progress","en").unwrap();
+        db.finish(&job.id,true,"Done").unwrap();
+        db.queue_completed_reply(&job.id,&job.session_id,owner,"Done","en").unwrap();
+        let list=db.task_list(owner,"","all",0).unwrap();
+        assert_eq!(list.rows.len(),2);
+        assert_eq!((list.queued,list.completed),(1,1));
+        assert_eq!(db.task_list(owner,"#1","all",0).unwrap().rows.len(),1);
+        let detail=db.task_detail(owner,&job.id).unwrap().unwrap();
+        assert_eq!(detail.instruction,"First prompt");
+        assert_eq!(detail.result.as_deref(),Some("Done"));
+        assert_eq!(detail.related.len(),1);
+        assert!(detail.mail.iter().any(|m|m.kind=="new_task_ack"));
+        assert!(detail.mail.iter().any(|m|m.kind=="result"));
+        assert!(detail.mail.iter().all(|m|!m.body.contains("Second prompt")));
+        assert!(db.task_detail("other@example.com",&job.id).unwrap().is_none());
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn progress_coalesces_unsent_notices_and_interruption_is_queued_once(){
         let (gateway,dir)=gateway();
         let mut cfg=gateway.settings();
