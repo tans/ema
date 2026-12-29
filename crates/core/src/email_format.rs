@@ -81,8 +81,9 @@ fn parse_marker(line:&str)->Option<&str>{
 }
 /// A footer is only considered an echo after checking the sender and stored outbound ID.
 pub fn footer_marker_id(body:&str)->Option<&str>{
-    let (before,line)=body.trim_end().rsplit_once('\n')?;
-    if !before.ends_with("\n\n------"){return None;}
+    let mut lines=body.trim_end().lines().rev();
+    let line=lines.next()?;
+    if lines.next()!=Some("------") || lines.next()!=Some(""){return None;}
     parse_marker(line)
 }
 pub fn envelope(kind: &str, mid: &str, body: &str) -> String {
@@ -220,6 +221,7 @@ mod presentation_tests {
         let rendered=envelope("result",id,"Completed · CODEX\n\nOK");
         assert!(rendered.starts_with("Completed · CODEX"));
         assert_eq!(footer_marker_id(&rendered),Some(id));
+        assert_eq!(footer_marker_id(&rendered.replace("\n","\r\n")),Some(id));
         assert_eq!(marker_id(&rendered),None);
         assert_eq!(envelope("result",id,&rendered),rendered);
         assert_eq!(marker_id(&format!("{}\n\nOK",marker("result",id))),Some(id));
