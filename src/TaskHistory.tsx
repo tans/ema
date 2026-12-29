@@ -36,6 +36,22 @@ function state(task:Task,t:T){switch(task.state){
 }}
 function delivery(value:string|null,t:T){switch(value){case"sent":return t.sent;case"queued":case"sending":return t.sending;case"failed":return t.failedMail;case"cancelled":return t.cancelledMail;default:return t.unknown;}}
 function clean(body:string){return body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i,"").replace(/\r?\n\r?\n------\r?\nEMA-Message: v=1;[^\r\n]*\s*$/,"");}
+// Small local identifiers, not vendor logos; preserve the readable Agent label.
+const agentMarks:Record<string,{mark:string; tone:string}>={
+  pi:{mark:"π",tone:"pi"},
+  codex:{mark:"›_",tone:"codex"},
+  cc:{mark:"✳",tone:"claude"},claude:{mark:"✳",tone:"claude"},
+  opencode:{mark:"◇",tone:"opencode"},
+  gemini:{mark:"✦",tone:"gemini"},
+  omp:{mark:"π",tone:"omp"},
+  hermes:{mark:"H",tone:"hermes"},
+  alma:{mark:"A",tone:"alma"},
+};
+function AgentIcon({agent}:{agent:string}){
+  const key=agent.trim().toLowerCase();
+  const data=Object.prototype.hasOwnProperty.call(agentMarks,key)?agentMarks[key]:{mark:key.slice(0,1).toUpperCase()||"?",tone:"neutral"};
+  return <span aria-hidden="true" className={"task-agent-icon task-agent-"+data.tone}>{data.mark}</span>;
+}
 function Markdown({body}:{body:string}){
   // Do not load external images from task/email contents automatically.
   return <div className="history-markdown"><ReactMarkdown remarkPlugins={[remarkBreaks,remarkGfm]} components={{img:({alt})=><span>{alt||"[image]"}</span>}}>{clean(body)}</ReactMarkdown></div>;
@@ -88,12 +104,12 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
       <div className="history-list" aria-label={t.title}>{data.rows.slice(0,50).map(task=>
         <button type="button" key={task.id} className={"history-row task-row "+(selected===task.id?"selected":"")} aria-pressed={selected===task.id} onClick={()=>choose(task.id)}>
           <span className="task-row-main"><span className="task-number">{number(task,t)}</span><strong>{task.subject||t.noSubject}</strong><span className={"task-status "+task.state}>{state(task,t)}</span></span>
-          <span className="history-row-bottom"><span className="history-address">{task.agent.toUpperCase()} · {elapsed(task,now)}</span><time>{time(task.created_at,language)}</time></span>
+          <span className="history-row-bottom"><span className="history-address"><AgentIcon agent={task.agent}/>{task.agent.toUpperCase()} · {elapsed(task,now)}</span><time>{time(task.created_at,language)}</time></span>
         </button>)}</div>
       {selected&&<article className="history-detail task-detail" aria-label={t.title}>
         <button type="button" className="btn btn-ghost detail-back" onClick={()=>setSelected(null)}><ArrowLeft size={16}/>{t.back}</button>
         {detailError?<p className="history-error">{t.error}</p>:!shown?<p className="history-message">{t.loading}</p>:<>
-          <div className="task-detail-header"><span className="task-number">{number(shown.task,t)} · {shown.task.agent.toUpperCase()}</span><span className={"task-status "+shown.task.state}>{state(shown.task,t)}</span></div>
+          <div className="task-detail-header"><span className="task-number">{number(shown.task,t)} · <AgentIcon agent={shown.task.agent}/>{shown.task.agent.toUpperCase()}</span><span className={"task-status "+shown.task.state}>{state(shown.task,t)}</span></div>
           <h2>{shown.task.subject||t.noSubject}</h2>
           <div className="task-times"><span>{t.received}: {time(shown.task.created_at,language)}</span><span>{t.started}: {time(shown.task.started_at,language)}</span><span>{t.finished}: {time(shown.task.completed_at,language)}</span><span>{t.duration}: {elapsed(shown.task,now)}</span></div>
           {shown.task.cwd&&<p className="task-directory">{t.directory}: {shown.task.cwd}</p>}
