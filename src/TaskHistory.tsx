@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import { ArrowLeft } from "react-feather";
+import { ArrowLeft, Terminal } from "react-feather";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
@@ -36,21 +36,16 @@ function state(task:Task,t:T){switch(task.state){
 }}
 function delivery(value:string|null,t:T){switch(value){case"sent":return t.sent;case"queued":case"sending":return t.sending;case"failed":return t.failedMail;case"cancelled":return t.cancelledMail;default:return t.unknown;}}
 function clean(body:string){return body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i,"").replace(/\r?\n\r?\n------\r?\nEMA-Message: v=1;[^\r\n]*\s*$/,"");}
-// Small local identifiers, not vendor logos; preserve the readable Agent label.
-const agentMarks:Record<string,{mark:string; tone:string}>={
-  pi:{mark:"π",tone:"pi"},
-  codex:{mark:"›_",tone:"codex"},
-  cc:{mark:"✳",tone:"claude"},claude:{mark:"✳",tone:"claude"},
-  opencode:{mark:"◇",tone:"opencode"},
-  gemini:{mark:"✦",tone:"gemini"},
-  omp:{mark:"π",tone:"omp"},
-  hermes:{mark:"H",tone:"hermes"},
-  alma:{mark:"A",tone:"alma"},
+// Local upstream product marks; see THIRD_PARTY_NOTICES.md for exact sources.
+const agentIcons: Record<string,string>={
+  pi:"pi",codex:"codex",cc:"claude",claude:"claude",opencode:"opencode",
+  gemini:"gemini",omp:"omp",hermes:"hermes",openclaw:"openclaw",
 };
 function AgentIcon({agent}:{agent:string}){
   const key=agent.trim().toLowerCase();
-  const data=Object.prototype.hasOwnProperty.call(agentMarks,key)?agentMarks[key]:{mark:key.slice(0,1).toUpperCase()||"?",tone:"neutral"};
-  return <span aria-hidden="true" className={"task-agent-icon task-agent-"+data.tone}>{data.mark}</span>;
+  const icon=Object.prototype.hasOwnProperty.call(agentIcons,key)?agentIcons[key]:null;
+  return icon?<img className="task-agent-icon" src={"/agent-icons/"+icon+".svg"} alt="" aria-hidden="true" decoding="async"/>:
+    <Terminal className="task-agent-icon task-agent-generic" size={14} aria-hidden="true"/>;
 }
 function Markdown({body}:{body:string}){
   // Do not load external images from task/email contents automatically.
