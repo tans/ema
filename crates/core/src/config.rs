@@ -69,6 +69,8 @@ pub struct Settings {
     pub mail: MailSettings,
     pub router: RouterSettings,
     pub allowlist: Vec<String>,
+    /// Explicit subset of allowed senders permitted to query all local mailbox tasks.
+    pub task_query_admins: Vec<String>,
     pub agent_routes: Vec<AgentRoute>,
     pub projects: Vec<Project>,
     pub codex_command: String,
@@ -86,7 +88,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: "zh-CN".into(), mail: MailSettings::default(), router: RouterSettings::default(),
-            allowlist: Vec::new(), agent_routes: default_routes(), projects: Vec::new(), codex_command: "codex".into(),
+            allowlist: Vec::new(), task_query_admins: Vec::new(), agent_routes: default_routes(), projects: Vec::new(), codex_command: "codex".into(),
             workspace_write: false, poll_seconds: 30, progress_minutes: vec![5, 20, 60],
             enabled: false, onboarding_completed: false,
             presence_recipient: String::new(), device_name: String::new(),
@@ -126,6 +128,7 @@ impl Settings {
         if self.allowlist.iter().any(|v| !v.contains('@') || (v.contains('\r') || v.contains('\n'))) {
             bail!("allowlist must contain valid email addresses");
         }
+        if self.task_query_admins.iter().any(|v| !self.is_allowed(v)){bail!("Task query admins must be explicitly allowlisted");}
         if !self.presence_recipient.is_empty() {
             if self.presence_recipient.trim()!=self.presence_recipient
                 || self.presence_recipient.parse::<lettre::Address>().is_err()
