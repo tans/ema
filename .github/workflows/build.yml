@@ -33,6 +33,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --workspace --locked
+      - name: Test EMA CLI argument parser
+        run: cargo test -p ema-desktop --bin ema --locked
+      - name: Test local CLI round trip
+        if: matrix.platform == 'windows-latest'
+        run: cargo test -p ema-core --lib local_cli::tests::read_only_cli_real_round_trip --locked
       - name: Test core mail and device routing
         if: matrix.platform == 'macos-latest'
         run: cargo test -p ema-core --lib --locked
@@ -89,6 +94,8 @@ jobs:
           trap 'hdiutil detach -quiet "$MOUNT" || true' EXIT
           APP_PATH="$MOUNT/EMA.app"
           test -d "$APP_PATH" || { echo "::error::EMA.app absent from DMG"; exit 1; }
+          test -x "$APP_PATH/Contents/MacOS/ema" || { echo "::error::EMA CLI absent from DMG"; exit 1; }
+          "$APP_PATH/Contents/MacOS/ema" --version
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           codesign -dv --verbose=2 "$APP_PATH" 2>&1 | tee /tmp/ema-codesign.log
           grep -q 'Signature=adhoc' /tmp/ema-codesign.log
