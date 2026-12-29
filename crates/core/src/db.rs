@@ -124,6 +124,10 @@ impl Database {
             CREATE TABLE IF NOT EXISTS outbox_attempts (
               id INTEGER PRIMARY KEY AUTOINCREMENT, outbox_id TEXT NOT NULL REFERENCES outbox(id),
               attempted_at INTEGER NOT NULL, state TEXT NOT NULL, error TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS device_identity (
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS device_report_events (
+              event_id TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS jobs_pending ON jobs(state);
             CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(state, next_attempt);
         "#)?;
@@ -364,6 +368,8 @@ impl Database {
     pub fn incoming_result(&self, mailbox: &str, validity: u32, uid: u32, status: &str, detail: &str) -> Result<()> {
         let (kind, reason) = match status {
             "echo" => (Some("echo"), "EMA-generated message; no task or reply"),
+            "device_status" => (Some("device"), "Device status inquiry; no task was created"),
+            "wrong_device" => (Some("invalid"), "Message targets another device"),
             "ordinary" => (Some("unrelated"), "No recognized Agent prefix or known conversation reference"),
             "automated" => (Some("unrelated"), "Automated or bulk message"),
             "unauthorized" => (Some("unrelated"), "Sender is not allowlisted"),
@@ -522,6 +528,45 @@ impl Database {
             params![message_id,agent,native_session,cwd])?;
         tx.commit()?;
         Ok(true)
+    }
+    pub fn device_id(&self) -> Result<String> {
+        let c=self.lock()?;
+        c.execute("INSERT OR IGNORE INTO device_identity(singleton,id) VALUES(1,?1)",
+            [Uuid::new_v4().to_string()])?;
+        Ok(c.query_row("SELECT id FROM device_identity WHERE singleton=1",[],|r|r.get(0))?)
+    }
+    /// A report is a non-task outbox message; event IDs prevent duplicate status replies.
+    pub fn queue_device_report(&self, event_id:&str, mailbox:&str, recipient:&str,
+        subject:&str, body:&str, reply_to:&str) -> Result<bool> {
+        let mut c=self.lock()?;
+        let tx=c.transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO device_report_events VALUES(?1,strftime('%s','now'))",[event_id])?==0 {
+            return Ok(false);
+        }
+        // Only the newest startup report matters; do not send a stale queued hello after restart.
+        if reply_to.is_empty(){
+            tx.execute("UPDATE outbox SET state='cancelled' WHERE source='device' AND in_reply_to='' AND state='queued'",[])?;
+        }
+        let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
+        let mid=format!("<ema-device-{}@{}>",Uuid::new_v4(),domain);
+        tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,source,sender,created_at,kind)
+            VALUES(?1,?2,?3,?4,?5,?5,?6,'device',?7,strftime('%s','now'),'device')",
+            params![Uuid::new_v4().to_string(),mid,recipient,fmt::single_line(subject,150),reply_to,fmt::envelope("device",&mid,body),mailbox])?;
+        tx.commit()?;
+        Ok(true)
+    }
+    /// Verify the destination and originating mailbox again immediately before delivery.
+    pub fn device_report_current(&self,id:&str,mailbox:&str,recipient:&str,enabled:bool)->Result<bool>{
+        let c=self.lock()?;
+        let valid=enabled && !recipient.is_empty() && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='queued' AND source='device' AND sender=?2 AND recipient=?3)",
+            params![id,mailbox,recipient],|r|r.get::<_,bool>(0))?;
+        if !valid{c.execute("UPDATE outbox SET state='cancelled' WHERE id=?1 AND source='device' AND state='queued'",[id])?;}
+        Ok(valid)
+    }
+    pub fn cancel_device_reports(&self)->Result<()>{
+        self.lock()?.execute("UPDATE outbox SET state='cancelled' WHERE source='device' AND state='queued'",[])?;
+        Ok(())
     }
     pub fn pending_outbox(&self, include_task:bool) -> Result<Vec<Outbound>> {
         let c=self.lock()?;
