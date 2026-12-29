@@ -78,6 +78,9 @@ pub struct Settings {
     pub progress_minutes: Vec<u64>,
     pub enabled: bool,
     pub onboarding_completed: bool,
+    /// Empty recipient means device reporting is disabled. Never expands the allowlist.
+    pub presence_recipient: String,
+    pub device_name: String,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -86,6 +89,7 @@ impl Default for Settings {
             allowlist: Vec::new(), agent_routes: default_routes(), projects: Vec::new(), codex_command: "codex".into(),
             workspace_write: false, poll_seconds: 30, progress_minutes: vec![10, 30, 60],
             enabled: false, onboarding_completed: false,
+            presence_recipient: String::new(), device_name: String::new(),
         }
     }
 }
@@ -117,6 +121,17 @@ impl Settings {
         if self.codex_command.trim().is_empty() { bail!("Codex executable is required"); }
         if self.allowlist.iter().any(|v| !v.contains('@') || (v.contains('\r') || v.contains('\n'))) {
             bail!("allowlist must contain valid email addresses");
+        }
+        if !self.presence_recipient.is_empty() {
+            if self.presence_recipient.trim()!=self.presence_recipient
+                || self.presence_recipient.parse::<lettre::Address>().is_err()
+                || !self.is_allowed(&self.presence_recipient) {
+                bail!("Device report recipient must be a saved allowed sender");
+            }
+            if self.device_name.trim().is_empty() || self.device_name.chars().count()>64
+                || self.device_name.chars().any(char::is_control) {
+                bail!("Device name must contain 1–64 printable characters");
+            }
         }
         let mut prefixes = std::collections::HashSet::new();
         let mut agents = std::collections::HashSet::new();

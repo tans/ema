@@ -12,6 +12,7 @@ pub mod cli;
 pub mod router;
 pub mod workspace;
 pub mod alma;
+pub mod device;
 
 use anyhow::Result;
 use config::Settings;
@@ -26,12 +27,13 @@ pub struct Gateway {
     outbox_ready: tokio::sync::Notify,
     mail_poll_lock: tokio::sync::Mutex<()>,
     activity: Arc<tokio::sync::RwLock<()>>,
+    reported: std::sync::Mutex<Option<String>>,
 }
 impl Gateway {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
         let cfg = Settings::read(&dir)?;
         let db = Arc::new(Database::open(&dir.join("ema.db"))?);
-        Ok(Arc::new(Self { dir, database: db, settings: RwLock::new(cfg), outbox_ready: tokio::sync::Notify::new(), mail_poll_lock: tokio::sync::Mutex::new(()), activity: Arc::new(tokio::sync::RwLock::new(())) }))
+        Ok(Arc::new(Self { dir, database: db, settings: RwLock::new(cfg), outbox_ready: tokio::sync::Notify::new(), mail_poll_lock: tokio::sync::Mutex::new(()), activity: Arc::new(tokio::sync::RwLock::new(())), reported: std::sync::Mutex::new(None) }))
     }
     /// Every operation that can receive, send or execute mail holds a shared guard.
     pub fn begin_activity(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -47,10 +49,18 @@ impl Gateway {
         self.settings.read().expect("settings lock").clone()
     }
     pub fn save(&self, new: Settings) -> Result<()> {
+        let mut reported=self.reported.lock().expect("device report lock");
+        let old=self.settings();
         new.write(&self.dir)?;
+        if old.presence_recipient!=new.presence_recipient || old.device_name!=new.device_name
+            || old.mail.address!=new.mail.address || !new.enabled {
+            self.database.cancel_device_reports()?;
+            *reported=None;
+        }
         *self.settings.write().expect("settings lock") = new;
         Ok(())
     }
+    pub fn device_id(&self)->Result<String>{self.database.device_id()}
     pub fn stats(&self) -> Result<Stats> { self.database.stats() }
     pub async fn run(self: Arc<Self>) {
         let a = self.clone();
@@ -83,12 +93,36 @@ impl Gateway {
         loop {
             let cfg = self.settings();
             if cfg.enabled {
-                if let Err(error) = self.poll_once(cfg.clone()).await {
-                    tracing::warn!("mail poll failed: {error:#}");
+                match self.poll_once(cfg.clone()).await {
+                    Ok(()) => { if let Err(error)=self.report_ready(&cfg) {
+                        tracing::warn!("device report preparation failed: {error:#}");
+                    } },
+                    Err(error) => tracing::warn!("mail poll failed: {error:#}"),
                 }
+            } else {
+                *self.reported.lock().expect("device report lock")=None;
             }
             tokio::time::sleep(Duration::from_secs(cfg.poll_seconds.max(15))).await;
         }
+    }
+    /// Report only after the inbox can actually be polled. A hello is a timestamped
+    /// observation, not a continuous online guarantee or new authorization.
+    fn report_ready(&self,polled:&Settings)->Result<()>{
+        let _activity=self.begin_activity()?;
+        let mut reported=self.reported.lock().expect("device report lock");
+        let cfg=self.settings();
+        if cfg.mail.address!=polled.mail.address || cfg.mail.username!=polled.mail.username
+            || cfg.mail.imap_host!=polled.mail.imap_host || cfg.mail.imap_port!=polled.mail.imap_port{return Ok(());}
+        if !device::report_enabled(&cfg){*reported=None;return Ok(());}
+        let key=serde_json::to_string(&(&cfg.mail.address,&cfg.presence_recipient,&cfg.device_name,&cfg.agent_routes,&cfg.codex_command))?;
+        if reported.as_deref()==Some(key.as_str()){return Ok(());}
+        let id=self.device_id()?;
+        let body=device::announcement(&cfg,&id);
+        self.database.queue_device_report(&format!("boot:{}",uuid::Uuid::new_v4()),&cfg.mail.address,
+            &cfg.presence_recipient,"EMA Device Online v1",&body,"")?;
+        *reported=Some(key);
+        self.outbox_ready.notify_one();
+        Ok(())
     }
     /// Manual receipt uses exactly the same pipeline as the scheduled poll.
     pub async fn receive_mail_now(&self) -> Result<()> {
@@ -96,7 +130,8 @@ impl Gateway {
         anyhow::ensure!(cfg.enabled, "{}", text(&cfg.language,
             "收件已暂停，请先在设置中启用接收邮件任务。",
             "Mail receiving is paused. Enable Receive email tasks in Settings first."));
-        self.poll_once(cfg).await
+        self.poll_once(cfg.clone()).await?;
+        self.report_ready(&cfg)
     }
     async fn poll_once(&self, config: Settings) -> Result<()> {
         let _activity = self.begin_activity()?;
@@ -154,7 +189,26 @@ impl Gateway {
         }
         // Old clients may still include an EMA-Code. It no longer authorizes
         // execution, but must never reach an Agent or persisted task prompt.
+        // Metadata-only status queries are never handed to an Agent.
+        if let Some(target)=incoming.subject.strip_prefix("EMA Status ") {
+            if !device::report_enabled(cfg) || !incoming.sender.eq_ignore_ascii_case(&cfg.presence_recipient)
+                || target.trim()!=self.device_id()? { return Ok("wrong_device"); }
+            let id=self.device_id()?;
+            let body=device::announcement(cfg,&id);
+            self.database.queue_device_report(&format!("status:{}",incoming.message_id),&cfg.mail.address,
+                &cfg.presence_recipient,"EMA Device Status v1",&body,&incoming.message_id)?;
+            self.outbox_ready.notify_one();
+            return Ok("device_status");
+        }
         let mut body = mail::redact_access_codes(incoming.body.trim());
+        // Optional target line protects new tasks and replies from accidental delivery
+        // to another device. Legacy emails without a marker keep their existing behavior.
+        if body.trim_start().starts_with("EMA-Device:") {
+            match device::targeted_body(&body,&self.device_id()?) {
+                Ok(clean) => body=clean.to_owned(),
+                Err(()) => return Ok("wrong_device"),
+            }
+        }
         let previous = self.database.find_by_references(&incoming.references)?;
         let mut hook=self.database.find_hook_report(&incoming.references)?;
         if hook.is_none() {
@@ -298,14 +352,19 @@ impl Gateway {
         if pending.is_empty() { return Ok(()); }
         let pass = config::secret("mail")?;
         for outgoing in pending {
-            let mail_config = cfg.mail.clone();
+            let live=self.settings();
+            if outgoing.kind=="device" && !self.database.device_report_current(
+                &outgoing.id,&live.mail.address,&live.presence_recipient,device::report_enabled(&live))? {continue;}
+            // Use current validated settings for device reports; legacy sending is unchanged.
+            let mail_config = if outgoing.kind=="device" {live.mail.clone()} else {cfg.mail.clone()};
+            let sender=mail_config.address.clone();
             let password = pass.clone();
             let id = outgoing.id.clone();
             let attempts = outgoing.attempts;
             let result = tokio::task::spawn_blocking(move ||
                 mail::send(&mail_config, &password, &outgoing)).await?;
             let error=result.as_ref().err().map(|err|mail::redact_smtp_error(&format!("{err:#}"),&pass));
-            self.database.outbox_result(&id,error.as_deref(),attempts,true,&cfg.mail.address)?;
+            self.database.outbox_result(&id,error.as_deref(),attempts,true,&sender)?;
             if let Some(err) = error { tracing::warn!("smtp send failed: {err}"); }
         }
         Ok(())
@@ -337,6 +396,48 @@ mod mail_regression_tests {
         mail::Incoming { uid: 1, message_id: "<user-task@example.com>".into(),
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
+    }
+    #[tokio::test]
+    async fn device_hello_status_and_target_guard_do_not_create_jobs() {
+        let (gateway,dir)=gateway();
+        let id=gateway.device_id().unwrap();
+        assert_eq!(id,gateway.device_id().unwrap());
+        let mut cfg=gateway.settings();
+        cfg.mail.username=cfg.mail.address.clone();
+        cfg.mail.imap_host="imap.example.com".into();
+        cfg.mail.smtp_host="smtp.example.com".into();
+        cfg.enabled=true;
+        cfg.device_name="Test Mac".into();
+        cfg.presence_recipient="owner@example.com".into();
+        gateway.save(cfg.clone()).unwrap();
+        // Exercise the post-poll entry point without touching any real mailbox.
+        gateway.report_ready(&cfg).unwrap();
+        gateway.report_ready(&cfg).unwrap();
+        let rows=gateway.database.pending_outbox(true).unwrap();
+        assert_eq!(rows.len(),1);
+        assert_eq!(rows[0].kind,"device");
+        assert!(rows[0].body.contains(&id)&&rows[0].body.contains("Test Mac"));
+        let mut wrong=incoming("EMA-Device: wrong-id\nPlease run a task");
+        assert_eq!(gateway.on_message(&cfg,wrong.clone()).await.unwrap(),"wrong_device");
+        wrong.subject=format!("EMA Status {id}");
+        wrong.body="Do not execute any body text".into();
+        assert_eq!(gateway.on_message(&cfg,wrong.clone()).await.unwrap(),"device_status");
+        assert_eq!(gateway.on_message(&cfg,wrong).await.unwrap(),"device_status");
+        assert_eq!(gateway.database.pending_outbox(true).unwrap().len(),2);
+        assert_eq!(gateway.stats().unwrap().total_sessions,0);
+        let mut outsider=incoming("");
+        outsider.sender="unapproved@example.com".into();
+        outsider.subject=format!("EMA Status {id}");
+        assert_eq!(gateway.on_message(&cfg,outsider).await.unwrap(),"unauthorized");
+        // Disabling contact cancels its unsent reports and does not expand dispatch rights.
+        cfg.presence_recipient.clear();
+        gateway.save(cfg.clone()).unwrap();
+        assert!(gateway.database.pending_outbox(true).unwrap().is_empty());
+        drop(gateway);
+        let reopened=Gateway::open(dir.clone()).unwrap();
+        assert_eq!(reopened.device_id().unwrap(),id);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn updater_excludes_active_work_and_blocks_new_work_until_released() {

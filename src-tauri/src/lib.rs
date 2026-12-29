@@ -26,6 +26,10 @@ struct AgentStatus {
     command: String,
 }
 #[tauri::command]
+fn get_device_id(state: tauri::State<'_, Arc<Gateway>>) -> Result<String,String> {
+    state.device_id().map_err(|e|e.to_string())
+}
+#[tauri::command]
 fn get_settings(state: tauri::State<'_, Arc<Gateway>>) -> Settings {
     state.settings()
 }
@@ -183,7 +187,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
-            get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
+            get_device_id,get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
             get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])
         .on_window_event(|window,event| {
