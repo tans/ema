@@ -615,7 +615,7 @@ impl Database {
             let mut candidate=None;
             for row in rows {
                 let (job,agent,running)=row?;
-                let limit=i64::from(limits.get(&agent).copied().unwrap_or(crate::config::DEFAULT_AGENT_CONCURRENCY).clamp(1,8));
+                let limit=i64::from(limits.get(&agent).copied().unwrap_or(crate::config::DEFAULT_AGENT_CONCURRENCY).clamp(1, crate::config::MAX_AGENT_CONCURRENCY));
                 if running<limit { candidate=Some(job); break; }
             }
             candidate

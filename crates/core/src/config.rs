@@ -46,6 +46,7 @@ pub struct AgentRoute {
     pub enabled: bool,
 }
 pub const DEFAULT_AGENT_CONCURRENCY: u8 = 3;
+pub const MAX_AGENT_CONCURRENCY: u8 = 10;
 fn route_on() -> bool { true }
 pub fn default_routes() -> Vec<AgentRoute> {
     vec![
@@ -155,8 +156,8 @@ impl Settings {
             if !prefixes.insert(prefix) || !agents.insert(route.agent.as_str()) { bail!("duplicate agent or prefix"); }
         }
         for (agent, limit) in &self.agent_concurrency {
-            if !self.agent_routes.iter().any(|route| &route.agent == agent) || !(1..=8).contains(limit) {
-                bail!("Agent concurrency must be between 1 and 8 for a configured Agent");
+            if !self.agent_routes.iter().any(|route| &route.agent == agent) || !(1..=MAX_AGENT_CONCURRENCY).contains(limit) {
+                bail!("Agent concurrency must be between 1 and {MAX_AGENT_CONCURRENCY} for a configured Agent");
             }
         }
         let mut aliases = std::collections::HashSet::new();
@@ -197,7 +198,7 @@ impl Settings {
         Ok(path)
     }
     pub fn agent_limit(&self, agent: &str) -> u8 {
-        self.agent_concurrency.get(agent).copied().unwrap_or(DEFAULT_AGENT_CONCURRENCY).clamp(1,8)
+        self.agent_concurrency.get(agent).copied().unwrap_or(DEFAULT_AGENT_CONCURRENCY).clamp(1, MAX_AGENT_CONCURRENCY)
     }
     pub fn is_allowed(&self, sender: &str) -> bool {
         self.allowlist.iter().any(|s| s.eq_ignore_ascii_case(sender))
@@ -283,7 +284,7 @@ mod agent_concurrency_tests {
         assert_eq!(serde_json::from_str::<Settings>(&encoded).unwrap().agent_limit("codex"),3);
         cfg.agent_concurrency.insert("codex".into(),0);
         assert!(cfg.validate().is_err());
-        cfg.agent_concurrency.insert("codex".into(),9);
+        cfg.agent_concurrency.insert("codex".into(),11);
         assert!(cfg.validate().is_err());
         cfg.agent_concurrency.insert("codex".into(),1);
         cfg.agent_concurrency.insert("not-configured".into(),1);
