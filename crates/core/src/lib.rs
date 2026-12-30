@@ -323,11 +323,12 @@ impl Gateway {
                     text(&cfg.language,"安装或配置 Agent 后，重新发送任务。","Install or configure the Agent, then resend the task.")),&incoming.references,&incoming.subject)?;
             self.outbox_ready.notify_one(); return Ok("not_installed");
         };
-        if !agent::is_available(&executable.to_string_lossy()).await {
+        if let Err(error)=agent::availability(&executable).await {
+            let reason=format!("{} {}",text(&cfg.language,"Agent 命令未通过可用性检查。","The Agent CLI failed its availability check."),error);
             self.database.queue_route_error(
                 &incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
                 &fmt::route_error(&cfg.language, &agent, "", &body,
-                    "AGENT_UNAVAILABLE", text(&cfg.language,"Agent 命令未通过可用性检查。","The Agent CLI failed its availability check."),
+                    "AGENT_UNAVAILABLE", &reason,
                     text(&cfg.language,"检查本机 Agent 配置后，重新发送任务。","Check the local Agent configuration, then resend the task.")),&incoming.references,&incoming.subject)?;
             self.outbox_ready.notify_one(); return Ok("unavailable_runner");
         }

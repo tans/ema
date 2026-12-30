@@ -84,20 +84,16 @@ struct DetectedAgent { name: &'static str, installed: bool, supported: bool }
 
 #[tauri::command]
 fn detect_agents(state: tauri::State<'_, Arc<Gateway>>) -> Vec<DetectedAgent> {
-    let command = state.settings().codex_command;
-    let mut items = Vec::new();
-    for (name, executable, supported) in [
-        ("codex", command.as_str(), true), ("cc", "claude", false),
-        ("opencode", "opencode", false), ("pi", "pi", false),
-        ("omp", "omp", false), ("zcode", "zcode", false),
-        ("kimi", "kimi", false), ("dsh", "dsh", false),
-        ("hermes", "hermes", false), ("openclaw", "openclaw", false),
-        ("gemini", "gemini", false),
+    let settings=state.settings();
+    let mut items=Vec::new();
+    for (name,supported) in [
+        ("codex",true), ("cc",true), ("opencode",true), ("pi",true),
+        ("omp",true), ("zcode",false), ("kimi",false), ("dsh",false),
+        ("hermes",true), ("openclaw",false), ("gemini",true),
     ] {
         items.push(DetectedAgent {
             name,
-            installed: std::process::Command::new(executable).arg("--version")
-                .output().map(|o| o.status.success()).unwrap_or(false),
+            installed: ema_core::cli::resolve(name,&settings).is_some(),
             supported,
         });
     }

@@ -1,16 +1,25 @@
 use anyhow::{Context, Result};
 use crate::email_format::{self as fmt, text};
 use std::{process::Stdio, sync::Arc, time::Duration};
-use tokio::{io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader}, process::Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use crate::{config::Settings, db::{Database, Job, Session}};
 
 /// Detect the installed CLI when the first email creates a native session.
-pub async fn is_available(executable: &str) -> bool {
-    let mut command = Command::new(executable);
-    command.arg("--version").kill_on_drop(true)
+pub async fn availability(executable: &std::path::Path) -> Result<()> {
+    let mut command=crate::cli::command_for(executable)?;
+    command.arg("--version").kill_on_drop(true).stdin(Stdio::null())
         .stdout(Stdio::null()).stderr(Stdio::null());
-    matches!(tokio::time::timeout(Duration::from_secs(5), command.status()).await,
-        Ok(Ok(status)) if status.success())
+    for key in ["EMA_MAIL_PASSWORD","EMA_ROUTER_API_KEY","EMA_MAIL_ACCESS_CODE"]{command.env_remove(key);}
+    let seconds=if cfg!(windows){30}else{5};
+    match tokio::time::timeout(Duration::from_secs(seconds),command.status()).await {
+        Err(_)=>anyhow::bail!("Agent --version check exceeded {seconds}s"),
+        Ok(Err(error))=>anyhow::bail!("Agent launch failed: {:?} (OS error {:?})",error.kind(),error.raw_os_error()),
+        Ok(Ok(status)) if !status.success()=>anyhow::bail!("Agent --version exited with {status}"),
+        Ok(Ok(_))=>Ok(())
+    }
+}
+pub async fn is_available(executable: &str) -> bool {
+    availability(std::path::Path::new(executable)).await.is_ok()
 }
 
 /// Execute the installed CLI directly; never send email content through a shell.
@@ -27,7 +36,7 @@ pub async fn execute(db: Arc<Database>, config: Settings, job: Job, session: Ses
         path
     } else { config.project(&session.project)? };
     let executable=crate::cli::resolve("codex",&config).context("Codex CLI command is unavailable")?;
-    let mut cmd = Command::new(executable);
+    let mut cmd = crate::cli::command_for(&executable)?;
     cmd.arg("exec").arg("--json").arg("-C").arg(&cwd);
     // Mail-only sessions use an isolated directory rather than a Git checkout.
     // Agent permissions come from its native defaults/configuration or resumed session.
