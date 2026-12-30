@@ -79,7 +79,7 @@ jobs:
           patch = int(package.split(".")[2])
           scope = "desktop" if patch > 0 else "full"
           matrix = [
-              {"name": "macOS ARM64", "platform": "macos-15", "target": "aarch64-apple-darwin", "args": "--target aarch64-apple-darwin --bundles app,dmg"},
+              {"name": "macOS ARM64", "platform": "macos-latest", "target": "aarch64-apple-darwin", "args": "--target aarch64-apple-darwin --bundles app,dmg"},
               {"name": "Windows x64", "platform": "windows-latest", "target": "", "args": "--bundles nsis,msi"}
           ]
           if scope == "full":
