@@ -13,19 +13,21 @@ from datetime import datetime, timezone
 
 def installers(version, scope):
     files = [f"EMA_{version}_aarch64.dmg"]
+    if scope in ("desktop", "full"):
+        files += [f"EMA_{version}_x64-setup.exe", f"EMA_{version}_x64_en-US.msi"]
     if scope == "full":
-        files += [f"EMA_{version}_x64.dmg", f"EMA_{version}_amd64.deb", f"EMA_{version}_amd64.AppImage",
-                  f"EMA_{version}_x64-setup.exe", f"EMA_{version}_x64_en-US.msi"]
+        files += [f"EMA_{version}_x64.dmg", f"EMA_{version}_amd64.deb", f"EMA_{version}_amd64.AppImage"]
     return files
 
 
 def updater_targets(version, scope):
     targets = {"darwin-aarch64": f"EMA_{version}_aarch64.app.tar.gz"}
+    if scope in ("desktop", "full"):
+        targets.update({"windows-x86_64-nsis": f"EMA_{version}_x64-setup.exe",
+                        "windows-x86_64-msi": f"EMA_{version}_x64_en-US.msi"})
     if scope == "full":
         targets.update({"darwin-x86_64": f"EMA_{version}_x64.app.tar.gz",
-                        "linux-x86_64-appimage": f"EMA_{version}_amd64.AppImage",
-                        "windows-x86_64-nsis": f"EMA_{version}_x64-setup.exe",
-                        "windows-x86_64-msi": f"EMA_{version}_x64_en-US.msi"})
+                        "linux-x86_64-appimage": f"EMA_{version}_amd64.AppImage"})
     return targets
 
 
@@ -98,7 +100,7 @@ def main():
     parser.add_argument("--folder", type=Path, required=True)
     parser.add_argument("--root", type=Path)
     parser.add_argument("--platform")
-    parser.add_argument("--scope", choices=["patch", "full"])
+    parser.add_argument("--scope", choices=["patch", "desktop", "full"])
     parser.add_argument("--repository", default="tans/ema")
     args = parser.parse_args()
     if args.mode == "collect":

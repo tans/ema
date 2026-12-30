@@ -71,4 +71,4 @@ chmod +x EMA_*.AppImage
 
 启动后后台检查；没有更新或自动检查失败时不弹提示。发现新版本会在右下角 Toast 提醒，并保留“设置 → 软件更新”入口。也可以手动检查，点击下载后显示进度并验证签名，再确认安装和重启。失败可重试；运行中的邮件收发或 Agent 任务会阻止安装，请等待完成后重试。
 
-补丁版本仅更新 Apple Silicon。Intel Mac、Windows 和 Linux 等待下一次 X.Y.0 全平台发布；Linux 自动更新仅适用于可写位置的 AppImage，DEB 请手动升级。更新签名不替代 Apple 公证或 Windows Authenticode 签名。发布设置和平台限制见 [发布文档](RELEASING.md)。
+自 0.2.5 起补丁版本同时发布 Apple Silicon 与 Windows x64；Intel Mac 和 Linux 等待下一次 X.Y.0 全平台发布；Linux 自动更新仅适用于可写位置的 AppImage，DEB 请手动升级。更新签名不替代 Apple 公证或 Windows Authenticode 签名。发布设置和平台限制见 [发布文档](RELEASING.md)。

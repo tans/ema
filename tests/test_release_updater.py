@@ -19,6 +19,9 @@ class ReleaseAssets(unittest.TestCase):
         self.assertEqual(release.updater_targets("1.2.3", "patch"), {"darwin-aarch64": "EMA_1.2.3_aarch64.app.tar.gz"})
         targets = release.updater_targets("1.2.0", "full")
         self.assertEqual(set(targets), {"darwin-aarch64", "darwin-x86_64", "linux-x86_64-appimage", "windows-x86_64-nsis", "windows-x86_64-msi"})
+        desktop = release.updater_targets("1.2.3", "desktop")
+        self.assertEqual(set(desktop), {"darwin-aarch64", "windows-x86_64-nsis", "windows-x86_64-msi"})
+        self.assertEqual(len(release.expected_assets("1.2.3", "desktop")), 7)
         self.assertEqual(len(release.expected_assets("1.2.3", "patch")), 3)
         self.assertEqual(len(release.expected_assets("1.2.0", "full")), 13)
 
@@ -88,6 +91,20 @@ class SignedManifest(unittest.TestCase):
         manifest = self.generate(folder)
         self.assertEqual(set(manifest["platforms"]), {"darwin-aarch64"})
         self.assertEqual(len(list(folder.iterdir())), 5)
+
+    def test_desktop_patch_manifest_contains_arm64_and_windows_installers(self):
+        folder = self.fixture("desktop", "1.2.3")
+        manifest = self.generate(folder, "desktop")
+        self.assertEqual(set(manifest["platforms"]), {"darwin-aarch64", "windows-x86_64-nsis", "windows-x86_64-msi", "windows-x86_64"})
+        self.assertEqual(manifest["platforms"]["windows-x86_64"], manifest["platforms"]["windows-x86_64-nsis"])
+        self.assertEqual(len(list(folder.iterdir())), 9)
+
+    def test_desktop_patch_requires_both_windows_signatures(self):
+        folder = self.fixture("desktop", "1.2.3")
+        (folder / "EMA_1.2.3_x64_en-US.msi.sig").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            self.generate(folder, "desktop")
+        self.assertFalse((folder / "latest.json").exists())
 
     def test_tampered_payload_never_produces_manifest(self):
         folder = self.fixture("patch", "1.2.3")

@@ -10,12 +10,12 @@ All four version manifests must agree: package.json, src-tauri/tauri.conf.json, 
 
 | Version | Installers | Updater platforms |
 | --- | --- | --- |
-| Patch X.Y.Z (Z > 0) | Apple Silicon ARM64 DMG | darwin-aarch64 |
+| Patch X.Y.Z (Z > 0) | Apple Silicon ARM64 DMG, Windows x64 NSIS + MSI | darwin-aarch64, windows-x86_64-nsis, windows-x86_64-msi (generic windows-x86_64 selects NSIS) |
 | Minor/major X.Y.0 | macOS ARM64 + Intel DMGs, Linux x64 DEB + AppImage, Windows x64 NSIS + MSI | darwin-aarch64, darwin-x86_64, linux-x86_64-appimage, windows-x86_64-nsis, windows-x86_64-msi (generic windows-x86_64 selects NSIS) |
 
 macOS updater payloads are signed `.app.tar.gz` archives, not DMGs. They are renamed to `EMA_VERSION_aarch64.app.tar.gz` and `EMA_VERSION_x64.app.tar.gz` so the two architectures cannot overwrite each other. Linux uses the raw signed AppImage; Windows uses the signed raw EXE/MSI, with bundle-specific keys so an MSI install keeps its installer type. Each updater payload has a `.sig` sidecar. `latest.json` contains the **contents** of those sidecars, not signature URLs. `SHA256SUMS` covers installers, updater payloads, signatures and latest.json.
 
-A patch manifest intentionally omits Intel, Windows and Linux. Those clients cannot update to the patch and wait for the next full release. With GitHub's single latest endpoint they do not fall back to a previous full release; manual checking may report a missing-platform error. Linux DEB installations need a manual DEB upgrade; this release feed advertises only the bundle-specific AppImage target (no generic Linux fallback), so DEB clients cannot accidentally select an AppImage payload. No ARM Windows/Linux or universal macOS updater is advertised.
+A desktop patch manifest intentionally omits Intel macOS and Linux. Those clients cannot update to the patch and wait for the next full release. With GitHub's single latest endpoint they do not fall back to a previous full release; manual checking may report a missing-platform error. Linux DEB installations need a manual DEB upgrade; this release feed advertises only the bundle-specific AppImage target (no generic Linux fallback), so DEB clients cannot accidentally select an AppImage payload. No ARM Windows/Linux or universal macOS updater is advertised.
 
 ## Signing key provisioning (manual, before release)
 
@@ -46,13 +46,13 @@ These commands have **not** been executed as part of implementation. The release
 ## Manual deployment and publication
 
 1. Configure the two secrets above, review this change, and choose a **new** version. For the first updater-capable release across all platforms, use X.Y.0. Existing installed releases without this feature require one manual installation before they can update in-app.
-2. Update all four version manifests together. Merge the reviewed change and bump to the current main. This repository automatically starts release.yml when package.json or release.yml changes on main; a matching vX.Y.Z tag on main or a manual dispatch from main also triggers it. This implementation did not bump versions, commit, push, tag or publish.
+2. Update all four version manifests together. Merge the reviewed change and bump to the current main. This repository automatically starts release.yml when package.json or release.yml changes on main; a matching vX.Y.Z tag on main or a manual dispatch from main also triggers it. Published tags are immutable: use a new version to add platforms.
 3. The workflow validates source/version/secrets and creates or reuses a draft Alpha release. It builds only the selected matrix with `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, producing updater artifacts via `bundle.createUpdaterArtifacts: true`. It verifies macOS ad-hoc signatures in each DMG.
 4. The collection script requires exact nonempty installer/payload/signature files. After all builds succeed, the manifest job installs `minisign` and cryptographically verifies **every** updater artifact against the committed public key, checks its signed version, rejects missing/unexpected assets, then uploads latest.json and SHA256SUMS. Any failure leaves the release a draft.
 5. Publication rechecks main has not moved, requires both manifests, and publishes with `--prerelease=false --latest`. This is deliberate: GitHub's `/releases/latest/download/` does **not** select prereleases. Product maturity remains Alpha even though the GitHub prerelease flag must be false for this endpoint. Old Alpha prereleases are not modified.
 6. Inspect [Releases](https://github.com/tans/ema/releases), [Release Actions](https://github.com/tans/ema/actions/workflows/release.yml), and fetch the endpoint above. Confirm the version, architecture keys, exact asset URLs and SHA256SUMS. Test an older updater-capable app on each supported platform with controlled mailbox settings, then manually approve download and installation. A successful CI run alone is not this end-to-end acceptance.
 
-For a patch expect one DMG, one ARM64 app archive, its signature, latest.json and SHA256SUMS (5 assets). For a full release expect six installers, two macOS updater archives, five signatures, latest.json and SHA256SUMS (15 assets). The exclusive release queue does not cancel earlier runs. A draft retry can replace selected assets; stray assets from another scope cause validation to fail and must be reviewed/removed manually.
+For a desktop patch expect one DMG, one ARM64 app archive, Windows EXE and MSI, three signatures, latest.json and SHA256SUMS (9 assets). The internal `patch` scope remains ARM64-only for the separate Build CI fixture, not public releases. For a full release expect six installers, two macOS updater archives, five signatures, latest.json and SHA256SUMS (15 assets). The exclusive release queue does not cancel earlier runs. A draft retry can replace selected assets; stray assets from another scope cause validation to fail and must be reviewed/removed manually.
 
 ## Application behavior and mail protection
 

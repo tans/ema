@@ -133,7 +133,7 @@ ema tasks wait 12 --timeout 120 --json
 - **想让它继续刚才的工作？** 直接回复 EMA 的原任务结果邮件；别重新创建线程。
 - **不知道项目在哪？** 在任务里说明项目、使用已配置别名，或回复 EMA 的项目位置询问。普通请求直接使用默认工作空间；需要修改具体项目时建议明确项目或目录。
 - **一个邮箱能连接多台电脑？** 建议不要共用任务收件邮箱；报到收件邮箱可以共用。给每台设备一个独立任务地址，定向任务附上设备 ID。
-- **安装包提示安全警告？** Mac 使用 ad-hoc 签名而不是 Apple 公证；从 GitHub Release 获取并核对 SHA256SUMS。补丁版本只发布 Apple Silicon Mac；以实际 Release 资产为准。
+- **安装包提示安全警告？** Mac 使用 ad-hoc 签名而不是 Apple 公证；从 GitHub Release 获取并核对 SHA256SUMS。自 0.2.5 起补丁版本发布 Apple Silicon Mac 和 Windows x64；以实际 Release 资产为准。
 
 ## 7. 安全与开发
 
