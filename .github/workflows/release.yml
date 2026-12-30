@@ -121,6 +121,7 @@ jobs:
       contents: read
     with:
       package_macos: false
+      macos_checked_in_release_bundle: true
 
   initialize:
     name: Create draft release
@@ -226,6 +227,16 @@ jobs:
               return raw.startswith(bytes.fromhex("89504e470d0a1a0a")) and struct.unpack(">II", raw[16:24])[0] == struct.unpack(">II", raw[16:24])[1]
           assert any(square(p) for p in pngs), "Linux AppImage needs a square PNG bundle icon"
           PY
+      # Run the full Mac quality checks on the same ARM runner that signs the
+      # release. This avoids a second independent Mac runner allocation.
+      - name: Verify exact Mac ARM release source before packaging
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --locked
+          cargo test -p ema-desktop --bin ema --locked
+          cargo test -p ema-core --lib --locked
       - name: Build signed installers and updater artifacts
         shell: bash
         env:

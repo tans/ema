@@ -11,6 +11,10 @@ on:
       package_macos:
         type: boolean
         default: false
+      macos_checked_in_release_bundle:
+        description: Desktop Release runs Mac checks on its ARM signing runner
+        type: boolean
+        default: false
 permissions:
   contents: read
 
@@ -35,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [macos-latest, windows-latest]
+        platform: ${{ fromJSON(inputs.macos_checked_in_release_bundle && '["windows-latest"]' || '["macos-latest","windows-latest"]') }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
