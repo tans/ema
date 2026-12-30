@@ -349,7 +349,7 @@ impl Gateway {
                 workspace::Resolution::Found(cwd.clone())
             } else if session.project != "_agent_memory" {
                 workspace::Resolution::Found(cfg.project(&session.project)?.to_string_lossy().into_owned())
-            } else { workspace::resolve(&self.dir,&self.database,cfg,&incoming.subject,&body,&session.id)? }
+            } else { workspace::resolve(&self.dir,&self.database,cfg,&incoming.subject,&body,if session.agent_session.is_some(){None}else{Some(&incoming.sender)})? }
         } else if let Some(ref report)=hook {
             if let Some(path)=report.cwd.as_deref().and_then(|p|std::fs::canonicalize(p).ok()).filter(|p|p.is_dir()) {
                 workspace::Resolution::Found(path.to_string_lossy().into_owned())
@@ -358,9 +358,9 @@ impl Gateway {
                 let legacy = report.body.lines().find_map(|line|line.strip_prefix("Project: ").or_else(||line.strip_prefix("项目：")));
                 let project = report.cwd.as_deref().and_then(|p|std::path::Path::new(p).file_name()).and_then(|p|p.to_str()).or(legacy).unwrap_or("unknown");
                 if project=="unknown" || project=="未提供" || project.trim().is_empty() { workspace::Resolution::Clarify }
-                else { workspace::resolve(&self.dir,&self.database,cfg,"project",project,&incoming.message_id)? }
+                else { workspace::resolve(&self.dir,&self.database,cfg,"project",project,None)? }
             }
-        } else { workspace::resolve(&self.dir,&self.database,cfg,&incoming.subject,&body,&incoming.message_id)? };
+        } else { workspace::resolve(&self.dir,&self.database,cfg,&incoming.subject,&body,Some(&incoming.sender))? };
         let cwd=match &resolution { workspace::Resolution::Found(path)=>Some(path.as_str()), workspace::Resolution::Clarify=>None };
         let original = if let Some(ref session)=previous { self.database.pending_prompt(&session.id)? } else { None };
         let prompt = if let Some(ref initial)=original {
@@ -390,8 +390,12 @@ impl Gateway {
     async fn work_once(&self, cfg: Settings) -> Result<()> {
         let _activity = self.begin_activity()?;
         self.queue_interrupted_receipts(&cfg)?;
-        let Some(job) = self.database.claim()? else { return Ok(()); };
+        let Some(mut job) = self.database.claim()? else { return Ok(()); };
         let session = self.database.session(&job.session_id)?;
+        if session.cwd.as_deref().is_some_and(|cwd|workspace::is_default_workspace(&self.dir,&cfg.mail.address,&session.owner,cwd)) {
+            job.prompt.push_str("\n\n");
+            job.prompt.push_str(workspace::MEMORY_CONTEXT);
+        }
         // One timer for every runner. The execution future wins a simultaneous
         // deadline so an ended job never emits a fresh progress notice.
         let started=tokio::time::Instant::now();
@@ -523,6 +527,53 @@ mod mail_regression_tests {
         mail::Incoming { uid: 1, message_id: "<user-task@example.com>".into(),
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn natural_language_project_inventory_uses_default_workspace_and_memory() {
+        use std::os::unix::fs::PermissionsExt;
+        let (gateway,dir)=gateway();
+        let fake=dir.join("fake-codex");
+        std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\n/bin/cat > task-input.txt\nprintf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"native-default-session\"}' '{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"inventory OK\"}}' '{\"type\":\"turn.completed\"}'\n").unwrap();
+        std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg=gateway.settings();
+        cfg.codex_command=fake.to_string_lossy().into_owned();
+        let mut message=incoming("请盘点常用服务器项目和仓库，只汇总用途。");
+        message.subject="codex 盘点常用服务器项目".into();
+        assert_eq!(gateway.on_message(&cfg,message.clone()).await.unwrap(),"queued");
+        let session=gateway.database.find_by_references(&[message.message_id.clone()]).unwrap().unwrap();
+        let cwd=std::path::PathBuf::from(session.cwd.as_ref().unwrap());
+        assert!(cwd.join("AGENTS.md").is_file()&&cwd.join("MEMORY.md").is_file());
+        for ack in gateway.database.pending_outbox(true).unwrap(){
+            gateway.database.outbox_result(&ack.id,None,0,true,&cfg.mail.address).unwrap();
+        }
+        gateway.work_once(cfg.clone()).await.unwrap();
+        let prompt=std::fs::read_to_string(cwd.join("task-input.txt")).unwrap();
+        assert!(prompt.contains("请盘点常用服务器项目")&&prompt.contains("AGENTS.md")&&prompt.contains("MEMORY.md"));
+        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|m|m.kind=="result"&&m.body.contains("inventory OK")));
+        let mut second=incoming("另一条普通任务");
+        second.message_id="<second-default@test>".into();
+        second.subject="codex General request".into();
+        assert_eq!(gateway.on_message(&cfg,second.clone()).await.unwrap(),"queued");
+        let second_session=gateway.database.find_by_references(&[second.message_id]).unwrap().unwrap();
+        assert_eq!(session.cwd,second_session.cwd);
+        let mut reply=incoming("继续任务");
+        reply.message_id="<default-reply@test>".into();
+        reply.references=vec![message.message_id];
+        reply.subject="Re: codex 盘点常用服务器项目".into();
+        assert_eq!(gateway.on_message(&cfg,reply).await.unwrap(),"queued");
+        let mut same_name=cfg.clone();
+        let a=dir.join("a").join("ema-test-ambiguous-xyz");
+        let b=dir.join("b").join("ema-test-ambiguous-xyz");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        same_name.projects=vec![config::Project{alias:"a".into(),path:a},config::Project{alias:"b".into(),path:b}];
+        let mut ambiguous=incoming("Inspect ema-test-ambiguous-xyz");
+        ambiguous.message_id="<ambiguous-default@test>".into();
+        assert_eq!(gateway.on_message(&same_name,ambiguous).await.unwrap(),"awaiting_directory");
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
