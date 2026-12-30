@@ -1,10 +1,10 @@
-# EMA Alpha 安装指南（零成本分发）
+# EMA 安装指南
 
-> EMA 目前属于**实验性 Alpha 版本**，并非经过 Apple 公证或 Windows 可信发布者认证的稳定软件。当前版本的邮件来源验证、危险操作审批以及真实邮箱 / Codex 的端到端验收仍待完善。仅在自己控制的测试邮箱和**非敏感工作目录**中使用，运行权限由 Agent 自身默认或用户配置决定，EMA 不覆盖权限或自动批准操作。
+> EMA 安装包目前未经过 Apple 公证或 Windows 可信发布者认证。现有发件人白名单不等于强身份认证；不同平台和 Agent 的实际使用能力以验证结果为准。仅在自己控制的测试邮箱和**非敏感工作目录**中使用，运行权限由 Agent 自身默认或用户配置决定，EMA 不覆盖权限或自动批准操作。
 
 ## 下载与验证
 
-1. 普通用户可从 [EMA Releases](https://github.com/tans/ema/releases) 下载**公开的 Alpha 预览版**（启用自动更新后的新发布会标记为 Latest，而不是 GitHub Pre-release）。全部平台打包和校验成功后，GitHub Actions 自动公开预览版；若构建失败，则保留 Draft（不可公开下载）。开发者在版本 Tag 发布前，可到 [GitHub Actions](https://github.com/tans/ema/actions/workflows/build.yml) 的成功 CI 运行记录下载有效期 7 天的 `ema-macos-adhoc-dmg` 测试附件。
+1. 普通用户可从 [EMA Releases](https://github.com/tans/ema/releases) 下载**正式版本**（新发布标记为 Latest，而不是 GitHub Pre-release）。全部平台打包和校验成功后，GitHub Actions 自动公开版本；若构建失败，则保留 Draft（不可公开下载）。开发者在版本 Tag 发布前，可到 [GitHub Actions](https://github.com/tans/ema/actions/workflows/build.yml) 的成功 CI 运行记录下载有效期 7 天的 `ema-macos-adhoc-dmg` 测试附件。
 2. 选择对应系统安装包：
    - **macOS Apple Silicon**：ARM64 / aarch64 的 DMG
    - **macOS Intel**：x86_64 的 DMG

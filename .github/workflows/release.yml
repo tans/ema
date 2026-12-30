@@ -109,14 +109,14 @@ jobs:
           fi
 
   initialize:
-    name: Create draft pre-release
+    name: Create draft release
     needs: validate
     if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Create unpublished alpha release (and tag if missing)
+      - name: Create unpublished release (and tag if missing)
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
@@ -143,13 +143,13 @@ jobs:
             echo "Reusing draft for $RELEASE_TAG (same source SHA)"
           else
             cat > /tmp/release-notes.md <<NOTES
-          # EMA ${RELEASE_TAG} — Alpha preview
+          # EMA ${RELEASE_TAG}
 
           Packaging scope: ${RELEASE_SCOPE}. Patch versions ship macOS Apple Silicon (M-series) DMG and Windows x64 NSIS/MSI installers. Versions ending in .0 ship the full macOS/Windows/Linux matrix.
 
-          **No New App. Just Email.** A local-first Rust/Tauri email gateway, with bilingual settings, QQ Mail authorization code and local Agent Hooks.
+          **One host, one mailbox. Your personal Agent.** EMA is a local-first email task gateway with a task workbench, local CLI and bilingual settings.
 
-          **Experimental, not production-safe:** Email sender whitelist does not authenticate sender identity. Use a controlled test mailbox and non-sensitive project context; keep workspace-write disabled.
+          **Security and usage:** Email sender whitelist does not authenticate sender identity. Use a trusted dedicated mailbox and non-sensitive project context; keep workspace-write disabled unless explicitly required. Agent permissions and approval policies remain in effect.
 
           - macOS: ad-hoc signed, **NOT** Apple Developer ID signed or notarized.
           - Windows: unsigned. Linux: unsigned.
@@ -162,8 +162,8 @@ jobs:
             # No --target or PATCH target_commitish. After the exact HEAD guard
             # GitHub creates the tag on its default branch without a workflow-
             # file cross-commit permission check.
-            gh release create "$RELEASE_TAG" --draft --prerelease \
-              --title "EMA $RELEASE_TAG (Alpha)" --notes-file /tmp/release-notes.md
+            gh release create "$RELEASE_TAG" --draft \
+              --title "EMA $RELEASE_TAG" --notes-file /tmp/release-notes.md
           fi
           STATE="$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft')"
           [[ "$STATE" == "true" ]] || { echo "::error::Refusing to mutate a public release"; exit 1; }
@@ -283,7 +283,7 @@ jobs:
           gh release upload "$RELEASE_TAG" bundles/latest.json bundles/SHA256SUMS --clobber
 
   publish:
-    name: Publish Alpha as latest updater release
+    name: Publish latest updater release
     needs: [validate, checksums]
     runs-on: ubuntu-latest
     permissions:

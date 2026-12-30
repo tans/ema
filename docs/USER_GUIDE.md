@@ -137,7 +137,7 @@ ema tasks wait 12 --timeout 120 --json
 
 ## 7. 安全与开发
 
-EMA 目前是 Alpha。现有发件人白名单不是加密邮件身份认证，设备 ID 也不是密码。只给受信任的专用邮箱和低风险项目使用；不要绕过本机 Agent 的权限、确认或沙箱。暂停接收会停止新邮件任务，但不等于撤销已执行的操作。邮箱凭据保存在本机 `~/.ema/secrets.json`（macOS/Linux 新文件权限 0600），不是系统钥匙串；Hook 报告本身可能包含敏感的会话内容。详见 [邮件协议](MAIL_FORMAT.md) 和 [Agent Hooks](AGENT_HOOKS.md)。
+现有发件人白名单不是加密邮件身份认证，设备 ID 也不是密码。只给受信任的专用邮箱和低风险项目使用；不要绕过本机 Agent 的权限、确认或沙箱。暂停接收会停止新邮件任务，但不等于撤销已执行的操作。邮箱凭据保存在本机 `~/.ema/secrets.json`（macOS/Linux 新文件权限 0600），不是系统钥匙串；Hook 报告本身可能包含敏感的会话内容。详见 [邮件协议](MAIL_FORMAT.md) 和 [Agent Hooks](AGENT_HOOKS.md)。
 
 开发需要 Rust、Node.js 20+ 和 Tauri 2 系统依赖：
 
