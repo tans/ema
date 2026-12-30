@@ -11,7 +11,7 @@ pub fn report_enabled(cfg:&Settings)->bool{
 pub fn announcement(cfg:&Settings,id:&str)->String{
     let agents:Vec<_>=cfg.agent_routes.iter()
         .filter(|r|cli::resolve(&r.agent,cfg).is_some())
-        .map(|r|json!({"agent":r.agent,"subject_prefix":r.prefix,"detected":true,"execution_adapter":matches!(r.agent.as_str(),"codex"|"cc"|"gemini"|"opencode"|"pi"|"omp"|"hermes")})).collect();
+        .map(|r|json!({"agent":r.agent,"subject_prefix":r.prefix,"detected":true,"execution_adapter":cli::supports_execution(&r.agent)})).collect();
     let payload=json!({
         "schema":"ema.device.v1","device_id":id,"device_name":cfg.device_name.trim(),
         "task_mailbox":cfg.mail.address,"observed_at":chrono::Utc::now().to_rfc3339(),

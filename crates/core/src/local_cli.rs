@@ -175,7 +175,8 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
             let items: Vec<Value> = cfg.agent_routes.iter().map(|route| {
                 let path = crate::cli::resolve(&route.agent, &cfg);
                 json!({"agent": route.agent,"prefix":route.prefix,"enabled":route.enabled,
-                    "command_found":path.is_some(),"path":path,"login_state":"unknown"})
+                    "command_found":path.is_some(),"path":path,"login_state":"unknown",
+                    "execution_adapter":crate::cli::supports_execution(&route.agent)})
             }).collect();
             Ok(Response::success(json!({"agents":items})))
         }

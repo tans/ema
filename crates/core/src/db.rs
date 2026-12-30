@@ -472,7 +472,7 @@ impl Database {
             "automated" => (Some("unrelated"), "Automated or bulk message"),
             "unauthorized" => (Some("unrelated"), "Sender is not allowlisted"),
             "empty" | "access_denied" | "owner_mismatch" | "unsupported"
-                | "not_installed" | "unavailable_runner" | "missing_session" | "malformed"
+                | "not_installed" | "unsupported_runner" | "unavailable_runner" | "missing_session" | "malformed"
                 | "too_large_for_task" | "unavailable" => (Some("invalid"), status),
             _ => (None, status),
         };

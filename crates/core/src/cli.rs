@@ -5,9 +5,8 @@ use std::{path::{Path,PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use tokio::process::Command;
 use crate::{config::Settings, db::{Database,Job,Session}};
 
-/// Any installed CLI is usable. There is no registration whitelist: a prefix
-/// is routable as long as the matching executable can be found on this machine
-/// (or is a configured absolute path). This replaces the old static allow-list.
+/// Resolve the executable for the configured Agent or report that it is absent.
+/// Finding a CLI does not imply EMA can run it; see `supports_execution`.
 fn command_name<'a>(agent:&'a str,config:&'a Settings)->Option<&'a str> {
     match agent {
         // Configured absolute/custom paths win for codex; the rest resolve by
@@ -18,11 +17,17 @@ fn command_name<'a>(agent:&'a str,config:&'a Settings)->Option<&'a str> {
     }
 }
 
+/// Whether EMA has a mail execution adapter, independently of installation.
+pub fn supports_execution(agent: &str) -> bool {
+    matches!(agent, "alma" | "codex" | "cc" | "gemini" | "opencode" | "pi" | "omp" | "hermes")
+}
+
 /// Whether an email reply can attempt to resume this Agent: the executable
 /// exists locally. Actual continuation may still fail later with a concrete
 /// error (missing session file, unavailable cwd, CLI error), which is
 /// reported back instead of being refused up front.
 pub fn resume_available(agent:&str)->bool {
+    if !supports_execution(agent) { return false; }
     match agent {
         "alma"=>true,
         "cc"=>resolve_name("claude").is_some(),

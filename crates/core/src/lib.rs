@@ -310,10 +310,15 @@ impl Gateway {
                 return Ok("invalid_directory");
             }
         };
-        // Every configured prefix is routable. There is no static support
-        // whitelist: resolution below (executable present on this machine)
-        // and the availability probe are the real gates. If execution later
-        // fails, the caller receives the actual error instead of a refusal.
+        if !cli::supports_execution(&agent) {
+            self.database.queue_route_error(
+                &incoming.message_id,&incoming.sender,&cfg.mail.address,&agent,&cfg.language,
+                &fmt::route_error(&cfg.language,&agent,"",&body,"AGENT_UNSUPPORTED",
+                    text(&cfg.language,"EMA 尚未实现此 Agent 的邮件执行适配器。","EMA does not have an email execution adapter for this Agent."),
+                    text(&cfg.language,"请使用已支持的 Agent 发起新任务。","Send a new task using a supported Agent.")),&incoming.references,&incoming.subject)?;
+            self.outbox_ready.notify_one();
+            return Ok("unsupported_runner");
+        }
         if agent!="alma" {
         let Some(executable)=cli::resolve(&agent,cfg) else {
             self.database.queue_route_error(
@@ -864,6 +869,21 @@ mod mail_regression_tests {
         assert_eq!(gateway.database.stats().unwrap().total_sessions, 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[tokio::test]
+    async fn openclaw_mail_is_rejected_before_creating_a_task() {
+        let (gateway, dir) = gateway();
+        let mut message = incoming("Only read.");
+        message.subject = "openclaw Connectivity test".into();
+        let cfg = gateway.settings();
+        assert_eq!(gateway.on_message(&cfg, message).await.unwrap(), "unsupported_runner");
+        let outgoing = gateway.database.pending_outbox(true).unwrap();
+        assert_eq!(outgoing.len(), 1);
+        assert!(outgoing[0].body.contains("AGENT_UNSUPPORTED"));
+        assert_eq!(gateway.database.stats().unwrap().total_sessions, 0);
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn empty_body_task_routes_like_normal() {
         let (gateway, dir) = gateway();

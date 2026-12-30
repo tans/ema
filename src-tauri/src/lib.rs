@@ -86,15 +86,11 @@ struct DetectedAgent { name: &'static str, installed: bool, supported: bool }
 fn detect_agents(state: tauri::State<'_, Arc<Gateway>>) -> Vec<DetectedAgent> {
     let settings=state.settings();
     let mut items=Vec::new();
-    for (name,supported) in [
-        ("codex",true), ("cc",true), ("opencode",true), ("pi",true),
-        ("omp",true), ("zcode",false), ("kimi",false), ("dsh",false),
-        ("hermes",true), ("openclaw",false), ("gemini",true),
-    ] {
+    for name in ["codex", "cc", "opencode", "pi", "omp", "zcode", "kimi", "dsh", "hermes", "openclaw", "gemini"] {
         items.push(DetectedAgent {
             name,
             installed: ema_core::cli::resolve(name,&settings).is_some(),
-            supported,
+            supported: ema_core::cli::supports_execution(name),
         });
     }
     items
@@ -150,11 +146,13 @@ async fn send_test_mail(state: tauri::State<'_, Arc<Gateway>>, recipient: String
 }
 
 #[tauri::command]
-fn agent_status(state: tauri::State<'_, Arc<Gateway>>) -> AgentStatus {
-    let command=state.settings().codex_command;
-    let installed=std::process::Command::new(&command).arg("--version")
-        .output().map(|o| o.status.success()).unwrap_or(false);
-    AgentStatus{installed,command}
+async fn agent_status(state: tauri::State<'_, Arc<Gateway>>) -> AgentStatus {
+    let cfg = state.settings();
+    let installed = match ema_core::cli::resolve("codex", &cfg) {
+        Some(path) => ema_core::agent::availability(&path).await.is_ok(),
+        None => false,
+    };
+    AgentStatus { installed, command: cfg.codex_command }
 }
 
 pub fn run() {
