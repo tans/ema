@@ -28,6 +28,8 @@ pub struct Row {
     pub number:i64,pub agent:String,pub subject:String,pub state:String,
     pub created:Option<i64>,pub started:Option<i64>,pub finished:Option<i64>,
     pub result_delivery:Option<String>,
+    pub sender_date:Option<i64>,pub received:Option<i64>,pub ack_sent:Option<i64>,
+    pub result_queued:Option<i64>,pub result_sent:Option<i64>,
 }
 fn status<'a>(language:&str,state:&str)->&'a str{
     match state{
@@ -41,6 +43,35 @@ fn status<'a>(language:&str,state:&str)->&'a str{
 fn timestamp(v:Option<i64>)->String{
     v.and_then(|v|chrono::DateTime::<chrono::Utc>::from_timestamp(v,0))
         .map(|v|v.to_rfc3339()).unwrap_or_else(||"-".into())
+}
+fn interval(start:Option<i64>,end:Option<i64>)->String {
+    start.zip(end).and_then(|(s,e)|e.checked_sub(s)).filter(|v|*v>=0)
+        .map(|v|format!("{v}s")).unwrap_or_else(||"-".into())
+}
+fn render_timing(language:&str,row:&Row)->String {
+    let mut body=String::from(text(language,"\n\n时间线（UTC）","\n\nTimeline (UTC)"));
+    for (label,value) in [
+        (text(language,"发件时间（邮件 Date，非可信时钟）","Sender time (unverified email Date)"),row.sender_date),
+        (text(language,"EMA 收信（本机归档）","EMA received (local archive)"),row.received),
+        (text(language,"受理 / 入队","Accepted / queued"),row.created),
+        (text(language,"受理回执 SMTP 接受","Acknowledgment SMTP accepted"),row.ack_sent),
+        (text(language,"开始执行","Execution started"),row.started),
+        (text(language,"结束执行","Execution ended"),row.finished),
+        (text(language,"结果回执入队","Result email queued"),row.result_queued),
+        (text(language,"结果回执 SMTP 接受","Result SMTP accepted"),row.result_sent)
+    ] {body.push_str(&format!("\n{label}: {}",timestamp(value)));}
+    body.push_str(text(language,"\n\n耗时拆解","\n\nTiming breakdown"));
+    for (label,start,end) in [
+        (text(language,"邮件投递 + 轮询（估计）","Inbound delivery + polling (estimate)"),row.sender_date,row.received),
+        (text(language,"本机受理","Local routing"),row.received,row.created),
+        (text(language,"受理回执发送","Acknowledgment send"),row.created,row.ack_sent),
+        (text(language,"回执后等待执行","Wait after acknowledgment"),row.ack_sent,row.started),
+        (text(language,"Agent 执行","Agent execution"),row.started,row.finished),
+        (text(language,"生成结果回执","Result preparation"),row.finished,row.result_queued),
+        (text(language,"结果回执发送","Result delivery to SMTP"),row.result_queued,row.result_sent)
+    ] {body.push_str(&format!("\n{label}: {}",interval(start,end)));}
+    body.push_str(text(language,"\n- 表示未知或尚未发生。SMTP 接受不代表收件方已收到；发件时间可能受客户端时钟影响。","\n- means unknown or not yet occurred. SMTP acceptance does not guarantee recipient delivery; sender time may be affected by clock skew."));
+    body
 }
 pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,i64),now:i64)->String{
     if query==Query::Invalid{
@@ -58,7 +89,7 @@ pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,
         let elapsed=row.started.map(|s|row.finished.unwrap_or(now).saturating_sub(s).max(0)).map(|v|format!(" · {v}s")).unwrap_or_default();
         body.push_str(&format!("\n\n#{} · {} · {}{elapsed}\n{}",row.number,fmt::single_line(&row.agent.to_ascii_uppercase(),40),status(language,&row.state),fmt::single_line(&row.subject,120)));
         if matches!(query,Query::One(_)){
-            body.push_str(&format!("\n{}: {}\n{}: {}\n{}: {}",text(language,"受理","Received"),timestamp(row.created),text(language,"开始","Started"),timestamp(row.started),text(language,"结束","Ended"),timestamp(row.finished)));
+            body.push_str(&render_timing(language,row));
             if let Some(delivery)=&row.result_delivery{
                 body.push_str(&format!("\n{}: {}",text(language,"结果邮件","Result email"),fmt::single_line(delivery,32)));
             }
@@ -77,6 +108,19 @@ pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn timing_distinguishes_unknown_and_real_intervals(){
+        let row=Row{number:15,agent:"codex".into(),subject:"Test".into(),state:"completed".into(),
+            sender_date:Some(1000),received:Some(1010),created:Some(1012),ack_sent:Some(1015),
+            started:Some(1018),finished:Some(1058),result_queued:Some(1059),result_sent:Some(1064),
+            result_delivery:Some("sent".into())};
+        let output=render("en",Query::One(15),&[row],(0,0,0,1,0,0),1070);
+        for value in ["Inbound delivery + polling (estimate): 10s","Local routing: 2s","Acknowledgment send: 3s",
+            "Wait after acknowledgment: 3s","Agent execution: 40s","Result preparation: 1s","Result delivery to SMTP: 5s"]{
+            assert!(output.contains(value),"{output}");
+        }
+        assert_eq!(interval(None,Some(2)),"-");
+        assert_eq!(interval(Some(10),Some(9)),"-");
+    }
     #[test] fn strict_commands(){
         assert_eq!(parse("EMA Tasks"),Some(Query::Active));
         assert_eq!(parse("ema task #12"),Some(Query::One(12)));

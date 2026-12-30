@@ -621,6 +621,46 @@ mod mail_regression_tests {
     }
 
     #[tokio::test]
+    async fn task_query_timeline_uses_inbox_and_smtp_records() {
+        let (gateway,dir)=gateway();
+        let cfg=gateway.settings();
+        let msg=incoming("Test timing");
+        let fetched=mail::FetchedMail {uid:1,message_id:msg.message_id.clone(),sender:msg.sender.clone(),
+            recipient:cfg.mail.address.clone(),cc:String::new(),references:String::new(),
+            original_date:"Tue, 29 Dec 2026 13:00:00 +0000".into(),subject:msg.subject.clone(),body:msg.body.clone(),
+            archive_note:String::new(),message:None,problem:String::new()};
+        gateway.database.record_incoming(&cfg.mail.address,1,&fetched).unwrap();
+        let session=gateway.database.store_inbound(&msg.message_id,&msg.sender,None,"codex","_agent_memory",
+            &msg.subject,&msg.body,Some(dir.to_str().unwrap()),true,&cfg.mail.address,&msg.body,None,"en").unwrap().unwrap();
+        let ack=gateway.database.pending_outbox(true).unwrap().into_iter().find(|m|m.kind=="new_task_ack").unwrap();
+        gateway.database.outbox_result(&ack.id,None,0,true,&cfg.mail.address).unwrap();
+        let job=gateway.database.claim().unwrap().unwrap();
+        gateway.database.finish(&job.id,true,"Done").unwrap();
+        gateway.database.queue_completed_reply(&job.id,&session,&cfg.mail.address,"Done","en").unwrap();
+        let result=gateway.database.pending_outbox(true).unwrap().into_iter().find(|m|m.kind=="result").unwrap();
+        gateway.database.outbox_result(&result.id,None,0,true,&cfg.mail.address).unwrap();
+        // Fixed offsets make the stage assertions independent of execution speed.
+        {
+            let conn=gateway.database.0.lock().unwrap();
+            conn.execute("UPDATE mail_inbox SET created_at=1798549210 WHERE message_id=?1",[&msg.message_id]).unwrap();
+            conn.execute("UPDATE jobs SET created_at=1798549212,started_at=1798549218,completed_at=1798549258 WHERE id=?1",[&job.id]).unwrap();
+            conn.execute("UPDATE outbox SET sent_at=1798549215 WHERE id=?1",[&ack.id]).unwrap();
+            conn.execute("UPDATE outbox SET created_at=1798549259,sent_at=1798549264 WHERE id=?1",[&result.id]).unwrap();
+        }
+        gateway.database.queue_task_query("<timing-query@test>",&cfg.mail.address,&msg.sender,"EMA Task 1",
+            crate::task_query::Query::One(1),false,"en").unwrap();
+        let out=gateway.database.pending_outbox(true).unwrap().into_iter().find(|m|m.kind=="query").unwrap();
+        for value in ["Local routing: 2s","Acknowledgment send: 3s","Wait after acknowledgment: 3s",
+            "Agent execution: 40s","Result preparation: 1s","Result delivery to SMTP: 5s"]{
+            assert!(out.body.contains(value),"{}",out.body);
+        }
+        assert!(out.body.contains("Sender time (unverified email Date)"));
+        assert!(out.body.contains("SMTP acceptance does not guarantee recipient delivery"));
+        assert_eq!(gateway.database.stats().unwrap().total_sessions,1);
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
     async fn task_queries_are_numbered_scoped_and_not_agent_jobs(){
         let (gateway,dir)=gateway();
         let mut cfg=gateway.settings();

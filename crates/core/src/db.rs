@@ -807,13 +807,21 @@ impl Database {
         let (one,before)=match query{Query::One(n)=>(Some(n),None),Query::History(n)=>(None,n),_=>(None,None)};
         let rows=if query==Query::Invalid{Vec::new()}else{
             let mut st=tx.prepare("SELECT j.display_no,s.agent,j.task_subject,j.state,j.created_at,j.started_at,j.completed_at,
-                (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1)
+                (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1),
+                i.original_date,i.created_at,a.sent_at,r.created_at,r.sent_at
                 FROM jobs j JOIN sessions s ON s.id=j.session_id
+                LEFT JOIN outbox a ON a.id=j.ack_outbox_id
+                LEFT JOIN mail_inbox i ON i.rowid=(SELECT mi.rowid FROM mail_inbox mi
+                    WHERE lower(mi.mailbox)=j.task_mailbox AND mi.message_id=a.in_reply_to
+                    ORDER BY mi.created_at,mi.rowid LIMIT 1)
+                LEFT JOIN outbox r ON r.id=(SELECT ro.id FROM outbox ro WHERE ro.job_id=j.id AND ro.kind='result' ORDER BY ro.rowid DESC LIMIT 1)
                 WHERE j.task_mailbox=?1 AND (?2 OR j.task_owner=?3) AND j.display_no IS NOT NULL
                 AND (?4 IS NULL OR j.display_no=?4) AND (?5 IS NULL OR j.display_no<?5)
                 ORDER BY CASE WHEN ?6 AND j.state IN ('running','queued','awaiting_directory') THEN 0 ELSE 1 END, j.display_no DESC LIMIT 21")?;
             let mapped=st.query_map(params![scope,admin,owner,one,before,query==Query::Active],|r|Ok(Row{
-                number:r.get(0)?,agent:r.get(1)?,subject:r.get(2)?,state:r.get(3)?,created:r.get(4)?,started:r.get(5)?,finished:r.get(6)?,result_delivery:r.get(7)?
+                number:r.get(0)?,agent:r.get(1)?,subject:r.get(2)?,state:r.get(3)?,created:r.get(4)?,started:r.get(5)?,finished:r.get(6)?,result_delivery:r.get(7)?,
+                sender_date:r.get::<_,Option<String>>(8)?.and_then(|v|chrono::DateTime::parse_from_rfc2822(&v).ok()).map(|v|v.timestamp()),
+                received:r.get(9)?,ack_sent:r.get(10)?,result_queued:r.get(11)?,result_sent:r.get(12)?
             }))?;
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
