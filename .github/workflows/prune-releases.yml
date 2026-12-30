@@ -1,0 +1,40 @@
+name: Prune old formal releases
+
+on:
+  workflow_run:
+    workflows: ["Desktop Release"]
+    types: [completed]
+    branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/prune-releases.yml"
+      - "scripts/prune_releases.py"
+      - "tests/test_prune_releases.py"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ema-release-retention
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    if: github.event_name == 'push' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Verify retention policy
+        run: python3 -m unittest discover -s tests -p test_prune_releases.py
+      - name: Preview old release candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/prune_releases.py
+      - name: Recheck and prune old published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/prune_releases.py --apply
