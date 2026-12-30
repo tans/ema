@@ -1,8 +1,16 @@
 name: Build
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      package_macos:
+        description: Also build a signed Apple Silicon test DMG (optional)
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      package_macos:
+        type: boolean
+        default: false:
 permissions:
   contents: read
 
@@ -50,8 +58,9 @@ jobs:
 
   macos-package:
     name: macOS DMG and verified signed updater
-    # Pull requests (including forks) must not receive the signing credentials.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # Optional manual development artifact only. Desktop Release runs its
+    # own signed platform bundling; the reusable quality gate skips this job.
+    if: inputs.package_macos == true && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4

@@ -1,6 +1,6 @@
 {
   "name": "ema-desktop",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "EMA: one host, one mailbox. Your personal agent.",
   "private": true,
   "type": "module",

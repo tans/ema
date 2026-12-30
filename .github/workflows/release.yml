@@ -69,7 +69,10 @@ jobs:
               desktop = tomllib.load(f)["package"]["version"]
           with Path("crates/core/Cargo.toml").open("rb") as f:
               core = tomllib.load(f)["package"]["version"]
-          assert len({package, tauri["version"], desktop, core}) == 1, "Version manifests differ"
+          npm_lock = json.loads(Path("package-lock.json").read_text())
+          with Path("Cargo.lock").open("rb") as f:
+              rust_lock = {entry["name"]: entry["version"] for entry in tomllib.load(f)["package"] if entry["name"] in {"ema-core", "ema-desktop"}}
+          assert len({package, tauri["version"], desktop, core, npm_lock["version"], npm_lock["packages"][""]["version"], rust_lock["ema-core"], rust_lock["ema-desktop"]}) == 1, "Version manifests or lockfiles differ"
           assert tauri["bundle"]["macOS"]["signingIdentity"] == "-", "Free macOS ad-hoc signing missing"
           assert re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", package), "Expected numeric X.Y.Z version"
           patch = int(package.split(".")[2])
@@ -108,9 +111,19 @@ jobs:
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           fi
 
+  checks:
+    name: Release quality gate
+    needs: validate
+    if: needs.validate.outputs.should_release == 'true'
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
+    with:
+      package_macos: false
+
   initialize:
     name: Create draft release
-    needs: validate
+    needs: [validate, checks]
     if: needs.validate.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -147,7 +160,7 @@ jobs:
 
           Packaging scope: ${RELEASE_SCOPE}. Patch versions ship macOS Apple Silicon (M-series) DMG and Windows x64 NSIS/MSI installers. Versions ending in .0 ship the full macOS/Windows/Linux matrix.
 
-          **One host, one mailbox. Your personal Agent.** EMA is a local-first email task gateway with a task workbench, local CLI and bilingual settings.
+          **One host, one mailbox. Your personal Agent.** EMA is a local-first email task gateway with a task workbench, local CLI and bilingual settings. Tasks can be interrupted by email, desktop or local CLI, and each Agent has a configurable concurrency limit.
 
           **Security and usage:** Email sender whitelist does not authenticate sender identity. Use a trusted dedicated mailbox and non-sensitive project context; keep workspace-write disabled unless explicitly required. Agent permissions and approval policies remain in effect.
 
@@ -300,12 +313,12 @@ jobs:
 
   publish:
     name: Publish latest updater release
-    needs: [validate, checksums]
+    needs: [validate, checks, checksums]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Publish only after selected platform builds pass
+      - name: Publish only after release checks and selected platform builds pass
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
