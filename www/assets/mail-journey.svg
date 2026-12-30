@@ -5,29 +5,29 @@
  <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1 8 5 1 9" fill="none" stroke="#0866ff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
  <symbol id="envelope" viewBox="0 0 36 28"><rect x="1" y="1" width="34" height="26" rx="5" fill="#fff" stroke="#0866ff" stroke-width="2"/><path d="M3 5l15 11L33 5M3 23l10-9m20 9-10-9" stroke="#0866ff" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/></symbol>
  <symbol id="chat" viewBox="0 0 46 42"><path d="M8 4H38a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H17l-8 6v-6H8a5 5 0 0 1-5-5V9a5 5 0 0 1 5-5z" fill="#fff" stroke="#0866ff" stroke-width="2"/><circle cx="14" cy="19" r="2.3" fill="#0866ff"/><circle cx="23" cy="19" r="2.3" fill="#0866ff"/><circle cx="32" cy="19" r="2.3" fill="#0866ff"/></symbol>
- <style>text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',Arial,sans-serif}.label{font-size:15px;fill:#607087}.primary{font-weight:700;font-size:22px;fill:#18212f}.small{font-size:13px;fill:#607087}.route{stroke:#0866ff;stroke-width:2;fill:none;stroke-linecap:round;stroke-dasharray:5 7;marker-end:url(#arrow)}.moving{display:block}@media(prefers-reduced-motion:reduce){.moving{display:none}}</style>
+ <style>text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',Arial,sans-serif}.label{font-size:15px;fill:#607087}.primary{font-weight:700;font-size:22px;fill:#18212f}.small{font-size:13px;fill:#607087}.route{stroke:#0866ff;stroke-width:2;fill:none;stroke-linecap:round;stroke-dasharray:5 7;marker-end:url(#arrow)}.return-route{stroke:#23734c;stroke-dasharray:none}.moving{display:block}@media(prefers-reduced-motion:reduce){.moving{display:none}}</style>
 </defs>
 <rect x="1" y="1" width="958" height="388" rx="16" fill="url(#bg)" stroke="#e0e8f4"/>
 <text x="25" y="36" class="label" font-weight="700" letter-spacing="1">一封邮件，从你的邮箱到你的 Agent</text>
 <!-- sender: a small chat surface and mail -->
 <rect x="28" y="85" width="154" height="180" rx="24" fill="#fff" stroke="#dce5f2"/>
 <use href="#chat" x="79" y="102" width="50" height="45"/>
-<text x="105" y="174" text-anchor="middle" class="primary">你 / Dot</text>
+<text x="105" y="174" text-anchor="middle" class="primary">常用邮箱</text>
 <use href="#envelope" x="46" y="193" width="30" height="23"/>
-<text x="84" y="211" class="label">Gmail</text>
+<text x="84" y="211" class="label">Gmail / Dot</text>
 <text x="105" y="244" text-anchor="middle" class="small">发任务 · 收结果</text>
 <!-- provider: a mail tray rather than a flow-chart box -->
 <path d="M250 130h112l25 38v64H225v-64z" fill="#eef4ff" stroke="#c4d8fc" stroke-width="1.5" stroke-linejoin="round"/>
 <path d="M225 168h45l10 15h53l10-15h44" fill="none" stroke="#98baf8" stroke-width="1.5"/>
 <use href="#envelope" x="287" y="88" width="42" height="32"/>
-<text x="306" y="212" text-anchor="middle" class="primary">QQ 邮箱</text>
-<text x="306" y="255" text-anchor="middle" class="label">Agent 的专属邮箱</text>
+<text x="306" y="212" text-anchor="middle" class="primary">专属邮箱</text>
+<text x="306" y="255" text-anchor="middle" class="label">QQ 邮箱示例</text>
 <!-- computer -->
 <rect x="473" y="66" width="452" height="235" rx="18" fill="#fff" stroke="#b6c7dd" stroke-width="2"/>
 <rect x="487" y="81" width="424" height="204" rx="10" fill="#f5f8fd" stroke="#e0e8f4"/>
 <circle cx="699" cy="73" r="2.2" fill="#a6b8d0"/>
 <path d="M451 301h496l-20 15H471z" fill="#e4ebf4" stroke="#b6c7dd" stroke-linejoin="round"/>
-<text x="698" y="340" text-anchor="middle" class="label">你的主机 · 本机执行 · 原有权限</text>
+<text x="698" y="340" text-anchor="middle" class="label">你的主机 · 本机执行</text>
 <!-- EMA dispatch in laptop -->
 <rect x="504" y="119" width="118" height="118" rx="17" fill="#fff" stroke="#bcd2f8"/>
 <use href="#envelope" x="544" y="139" width="38" height="29"/>
@@ -46,11 +46,11 @@
 <path d="M183 145H225" class="route"/><path d="M388 145h75q12 0 12 16v16h26" class="route"/>
 <text x="200" y="123" text-anchor="middle" class="small">发信</text>
 <text x="432" y="125" text-anchor="middle" class="small">收信</text>
-<path d="M504 226h-37Q445 226 445 261v21Q445 297 424 297H125Q105 297 105 278v-10" class="route" stroke-dasharray="none"/>
+<path d="M504 226h-37Q445 226 445 261v21Q445 297 424 297H125Q105 297 105 278v-10" class="route return-route"/>
 <rect x="243" y="281" width="142" height="29" rx="14.5" fill="#eef4ff" stroke="#d7e4ff"/>
 <text x="314" y="300" text-anchor="middle" fill="#0866ff" font-weight="600" font-size="13">结果邮件 ↩</text>
 <!-- moving envelopes; static diagram remains visible without animation -->
-<g class="moving"><use href="#envelope" x="-14" y="-11" width="28" height="22"/><animateMotion dur="6s" repeatCount="indefinite" path="M183 145H225 M388 145H463Q475 145 475 161V177H504"/></g>
-<g class="moving"><use href="#envelope" x="-14" y="-11" width="28" height="22"/><animateMotion dur="7s" repeatCount="indefinite" path="M504 226H467Q445 226 445 261V282Q445 297 424 297H125Q105 297 105 278V268"/></g>
+<g class="moving" visibility="hidden"><use href="#envelope" x="-14" y="-11" width="28" height="22"/><set attributeName="visibility" to="visible" begin="0.2s" dur="3.5s"/><animateMotion begin="0.2s" dur="3.5s" repeatCount="1" path="M183 145H225 Q306 115 388 145H463Q475 145 475 161V177H504"/></g>
+<g class="moving" visibility="hidden"><use href="#envelope" x="-14" y="-11" width="28" height="22"/><set attributeName="visibility" to="visible" begin="4.7s" dur="3.6s"/><animateMotion begin="4.7s" dur="3.6s" repeatCount="1" path="M504 226H467Q445 226 445 261V282Q445 297 424 297H125Q105 297 105 278V268"/></g>
 <text x="26" y="367" fill="#607087" font-size="12">示意：QQ 只是 Agent 的邮箱之一；任何可配置 IMAP / SMTP 的专用任务邮箱都适用。</text>
 </svg>

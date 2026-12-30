@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="360" height="510" viewBox="0 0 360 510" role="img" aria-labelledby="title desc">
+<title id="title">写信给你的 Agent</title><desc id="desc">你或 Dot 用常用邮箱发信，专属任务邮箱收到后，EMA 在你的主机上调用 Codex 或 Pi，结果通过邮件返回。</desc>
+<defs>
+<marker id="a" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M1 1 6 3.5 1 6" fill="none" stroke="#0866ff" stroke-width="1.4" stroke-linecap="round"/></marker>
+<symbol id="mail" viewBox="0 0 30 23"><rect x="1" y="1" width="28" height="21" rx="4" fill="#fff" stroke="#0866ff" stroke-width="1.6"/><path d="M2 4l13 10L28 4" fill="none" stroke="#0866ff" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+<style>text{font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',Arial,sans-serif}.title{fill:#172435;font-size:19px;font-weight:700}.small{fill:#53647a;font-size:13px}.line{fill:none;stroke:#0866ff;stroke-width:1.8;marker-end:url(#a);stroke-dasharray:4 5}.moving{display:block}@media(prefers-reduced-motion:reduce){.moving{display:none}}</style>
+</defs>
+<rect x="1" y="1" width="358" height="508" rx="16" fill="#f7faff" stroke="#e0e8f4"/>
+<text x="20" y="32" class="small" font-weight="700">一封邮件的旅程</text>
+<rect x="30" y="50" width="300" height="76" rx="14" fill="#fff" stroke="#dce5f2"/>
+<use href="#mail" x="48" y="71" width="40" height="30"/>
+<text x="105" y="81" class="title">你的常用邮箱</text><text x="105" y="105" class="small">你 / Dot · Gmail 示例</text>
+<path d="M180 126V150" class="line"/><text x="197" y="143" class="small">发任务</text>
+<rect x="30" y="155" width="300" height="76" rx="14" fill="#fff" stroke="#dce5f2"/>
+<path d="M48 181h40v27H48zm0 10h12l5 6h6l5-6h12" fill="#eef4ff" stroke="#0866ff" stroke-width="1.5" stroke-linejoin="round"/>
+<text x="105" y="186" class="title">Agent 专属邮箱</text><text x="105" y="209" class="small">QQ 邮箱示例</text>
+<path d="M180 231V255" class="line"/><text x="197" y="248" class="small">EMA 收取</text>
+<rect x="29" y="260" width="302" height="145" rx="15" fill="#fff" stroke="#b5c7de" stroke-width="1.5"/>
+<text x="180" y="287" text-anchor="middle" class="title">你的主机</text>
+<rect x="49" y="303" width="262" height="38" rx="9" fill="#edf4ff"/><use href="#mail" x="62" y="311" width="28" height="22"/><text x="104" y="327" class="title" font-size="17">EMA 接收与分发</text>
+<rect x="49" y="354" width="126" height="34" rx="7" fill="#fff" stroke="#dce5f2"/><rect x="185" y="354" width="126" height="34" rx="7" fill="#fff" stroke="#dce5f2"/><text x="112" y="376" text-anchor="middle" class="title" font-size="17">Codex</text><text x="248" y="376" text-anchor="middle" class="title" font-size="17">Pi</text>
+<path d="M311 390H341Q349 390 349 380V92Q349 82 339 82H333" fill="none" stroke="#23734c" stroke-width="1.6" marker-end="url(#a)"/>
+<rect x="70" y="431" width="220" height="48" rx="13" fill="#e9f4ec" stroke="#c7e5d0"/><text x="180" y="451" text-anchor="middle" fill="#23734c" font-size="15" font-weight="700">收到结果回信</text><text x="180" y="468" text-anchor="middle" class="small">直接回复，继续同一会话</text>
+<path d="M180 405V429" stroke="#23734c" stroke-width="1.6" fill="none" marker-end="url(#a)"/>
+<g class="moving" visibility="hidden"><use href="#mail" x="-13" y="-10" width="26" height="20"/><set attributeName="visibility" to="visible" begin=".2s" dur="3.1s"/><animateMotion begin=".2s" dur="3.1s" repeatCount="1" path="M180 122V258"/></g>
+<g class="moving" visibility="hidden"><use href="#mail" x="-13" y="-10" width="26" height="20"/><set attributeName="visibility" to="visible" begin="4.1s" dur="3.2s"/><animateMotion begin="4.1s" dur="3.2s" repeatCount="1" path="M311 390H341Q349 390 349 380V92Q349 82 339 82H333"/></g>
+</svg>
