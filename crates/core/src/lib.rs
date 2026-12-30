@@ -628,7 +628,7 @@ mod mail_regression_tests {
         let fetched=mail::FetchedMail {uid:1,message_id:msg.message_id.clone(),sender:msg.sender.clone(),
             recipient:cfg.mail.address.clone(),cc:String::new(),references:String::new(),
             original_date:"Tue, 29 Dec 2026 13:00:00 +0000".into(),subject:msg.subject.clone(),body:msg.body.clone(),
-            archive_note:String::new(),message:None,problem:String::new()};
+            archive_note:String::new(),message:None,problem:""};
         gateway.database.record_incoming(&cfg.mail.address,1,&fetched).unwrap();
         let session=gateway.database.store_inbound(&msg.message_id,&msg.sender,None,"codex","_agent_memory",
             &msg.subject,&msg.body,Some(dir.to_str().unwrap()),true,&cfg.mail.address,&msg.body,None,"en").unwrap().unwrap();
