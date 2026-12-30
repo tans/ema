@@ -615,7 +615,7 @@ impl Database {
             let mut candidate=None;
             for row in rows {
                 let (job,agent,running)=row?;
-                let limit=i64::from(limits.get(&agent).copied().unwrap_or(1).clamp(1,8));
+                let limit=i64::from(limits.get(&agent).copied().unwrap_or(crate::config::DEFAULT_AGENT_CONCURRENCY).clamp(1,8));
                 if running<limit { candidate=Some(job); break; }
             }
             candidate
@@ -940,6 +940,26 @@ mod concurrency_tests {
             c.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,state) VALUES(?1,?1,'tester@example.com','ack','','','','queued')",[id]).unwrap();
         }
         c.execute("INSERT INTO jobs(id,session_id,prompt,state,ack_outbox_id,task_mailbox,task_owner,task_subject) VALUES(?1,?2,'fixture','queued',?3,'test@example.com','tester@example.com','fixture')",params![job,session,ack_id]).unwrap();
+    }
+
+    #[test]
+    fn default_three_slots_per_agent() {
+        let dir=std::env::temp_dir().join(format!("ema-default-concurrency-{}",Uuid::new_v4()));
+        let db=Database::open(&dir.join("ema.db")).unwrap();
+        for n in 1..=4 {
+            fixture(&db,&format!("s{n}"),"codex",&format!("j{n}"),true);
+        }
+        fixture(&db,"pi-session","pi","pi-job",true);
+        let limits=BTreeMap::new();
+        for n in 1..=3 {
+            assert_eq!(db.claim_with_limits(&limits).unwrap().unwrap().id,format!("j{n}"));
+        }
+        assert_eq!(db.claim_with_limits(&limits).unwrap().unwrap().id,"pi-job");
+        assert!(db.claim_with_limits(&limits).unwrap().is_none());
+        db.finish("j1",true,"ok").unwrap();
+        assert_eq!(db.claim_with_limits(&limits).unwrap().unwrap().id,"j4");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

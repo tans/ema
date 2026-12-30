@@ -45,6 +45,7 @@ pub struct AgentRoute {
     #[serde(default = "route_on")]
     pub enabled: bool,
 }
+pub const DEFAULT_AGENT_CONCURRENCY: u8 = 3;
 fn route_on() -> bool { true }
 pub fn default_routes() -> Vec<AgentRoute> {
     vec![
@@ -72,7 +73,7 @@ pub struct Settings {
     /// Explicit subset of allowed senders permitted to query all local mailbox tasks.
     pub task_query_admins: Vec<String>,
     pub agent_routes: Vec<AgentRoute>,
-    /// Per-Agent maximum running tasks; absent routes inherit one slot.
+    /// Per-Agent maximum running tasks; absent routes inherit three slots.
     pub agent_concurrency: std::collections::BTreeMap<String,u8>,
     pub projects: Vec<Project>,
     pub codex_command: String,
@@ -196,7 +197,7 @@ impl Settings {
         Ok(path)
     }
     pub fn agent_limit(&self, agent: &str) -> u8 {
-        self.agent_concurrency.get(agent).copied().unwrap_or(1).clamp(1,8)
+        self.agent_concurrency.get(agent).copied().unwrap_or(DEFAULT_AGENT_CONCURRENCY).clamp(1,8)
     }
     pub fn is_allowed(&self, sender: &str) -> bool {
         self.allowlist.iter().any(|s| s.eq_ignore_ascii_case(sender))
@@ -272,7 +273,10 @@ mod agent_concurrency_tests {
     #[test]
     fn legacy_defaults_and_bounds() {
         let mut cfg:Settings=serde_json::from_str("{}").unwrap();
-        assert_eq!(cfg.agent_limit("codex"),1);
+        assert_eq!(cfg.agent_limit("codex"),3);
+        assert_eq!(cfg.agent_limit("pi"),3);
+        cfg.agent_concurrency.insert("pi".into(),1);
+        assert_eq!(cfg.agent_limit("pi"),1);
         cfg.agent_concurrency.insert("codex".into(),3);
         cfg.validate().unwrap();
         let encoded=serde_json::to_string(&cfg).unwrap();
