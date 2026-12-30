@@ -1,0 +1,71 @@
+name: Cleanup merged EMA branches
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cleanup-merged-branches-once.yml']
+permissions:
+  contents: write
+  pull-requests: read
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify all merged heads and atomically remove only verified branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          leases=()
+          deletes=()
+          while read -r branch sha pr; do
+            [[ -n "$branch" && "$branch" != main ]] || exit 1
+            ref="refs/heads/$branch"
+            current="$(git ls-remote --heads origin "$ref" | awk '{print $1}')"
+            if [[ -z "$current" ]]; then
+              echo "Already deleted: $branch"
+              continue
+            fi
+            [[ "$current" == "$sha" ]] || { echo "::error::Branch moved: $branch"; exit 1; }
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" > /tmp/ema-pr.json
+            jq -e --arg b "$branch" --arg s "$sha" '.merged == true and .base.ref == "main" and .head.ref == $b and .head.sha == $s' /tmp/ema-pr.json >/dev/null
+            merge="$(jq -r .merge_commit_sha /tmp/ema-pr.json)"
+            git merge-base --is-ancestor "$merge" origin/main || { echo "::error::Merge not in main: $branch"; exit 1; }
+            leases+=("--force-with-lease=$ref:$sha")
+            deletes+=(":$ref")
+          done <<'BRANCHES'
+          chore/ema-local-test-0.2.2 3017eacec40fa970a555aa2b459a254674086f84 45
+          chore/local-test-0.2.3 df9f8134225fc042a91a76428d4360978731aa9d 50
+          docs/personal-agent-email c7067dc1d5e80911378dc86f219f0ba78f84f4c2 57
+          feat/default-workspace-memory ada1fa38d9290b05a9232fc1c0658b511ff41e38 55
+          feat/ema-local-cli-readonly 6eb70f7bdbca657d78813a66963f00318b4f48ad 47
+          feat/email-device-discovery 2f2e26aef032c6f1cfb99a145d96371783893bb8 37
+          feat/explicit-email-cwd-0.2.4 eee0e4e18451d5058e6d87a6e2c4c23899ef279a 51
+          feat/issue-19-final-hooks-stats 73879fbf0a10432cb21974e2414e10dcffcf4f30 24
+          feat/issue-19-route-errors 09afe9deb2f05e532dbac78a0dee6ab39ce6f2f3 20
+          feat/issue-19-zcode-hook 670f534ae0e61a4061f5a008152de442454f1979 23
+          feat/mail-thread-presentation f21f3f98d4b60dca92f362376884009497ee50e2 40
+          feat/shared-mail-progress e1add81e363692c3a8ba3cbec6fdcbab64df5554 39
+          feat/task-query-ledger ff4661cc5f159fdc79502a1cf91c014410d94993 42
+          feat/task-timing-breakdown 7a6508729e1981493770e66c96915e1a7e61687e 56
+          feat/task-workspace 8794ac732d2dfa73d5a56f140397c1993a0b5bae 44
+          feat/www-static-site d7144bc5aba7488c0f4f1111ee31a28aed783331 54
+          fix/codex-terminal-reconnect 95fd696680e7ff93e5e192d69df4d9786904f383 49
+          fix/compact-real-agent-icons 469992734eb1099aad4d093e6a198ef480aee21a 53
+          fix/issue-21-release-head-guard 7ef53a5a2dc164a0e87259e3d2aec459bc5d9040 22
+          fix/task-agent-icons 2a310a3c0128f4d5f95b8fad3bad042ad0d85095 48
+          fix/task-timing-test-type 3b73c95809deefe6db2bc8a00a6e66c20145deca 58
+          fix/task-zebra-rows b561d37250b21ef869845f09d475c913b63a655d 52
+          fix/windows-agent-launch c5446400b24dccbe2e51d676d9690bdcff3ef01b 60
+          fix/www-mobile-personal-agent c34c5110fca8c4228d0f34e9fda5aeeea36fc38b 59
+          BRANCHES
+          if (( ${#deletes[@]} )); then
+            git push --atomic "${leases[@]}" origin "${deletes[@]}"
+          fi
+          echo "Remaining remote branches"
+          git ls-remote --heads origin
