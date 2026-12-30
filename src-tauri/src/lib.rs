@@ -146,13 +146,13 @@ async fn send_test_mail(state: tauri::State<'_, Arc<Gateway>>, recipient: String
 }
 
 #[tauri::command]
-async fn agent_status(state: tauri::State<'_, Arc<Gateway>>) -> AgentStatus {
+async fn agent_status(state: tauri::State<'_, Arc<Gateway>>) -> Result<AgentStatus, String> {
     let cfg = state.settings();
     let installed = match ema_core::cli::resolve("codex", &cfg) {
         Some(path) => ema_core::agent::availability(&path).await.is_ok(),
         None => false,
     };
-    AgentStatus { installed, command: cfg.codex_command }
+    Ok(AgentStatus { installed, command: cfg.codex_command })
 }
 
 pub fn run() {
