@@ -34,19 +34,119 @@ pub fn resume_available(agent:&str)->bool {
 /// per-user bins (GUI-launched apps often lack the shell PATH).
 pub fn resolve_name(name:&str)->Option<PathBuf> {
     let path=PathBuf::from(name);
-    if path.is_absolute() || name.contains(std::path::MAIN_SEPARATOR) {
-        return path.is_file().then_some(path);
+    if path.is_absolute() || path.components().count()>1 {
+        return resolve_candidate(&path);
     }
     let mut dirs:Vec<PathBuf>=std::env::var_os("PATH")
         .map(|value|std::env::split_paths(&value).collect()).unwrap_or_default();
+    #[cfg(not(windows))]
     dirs.extend(["/opt/homebrew/bin","/usr/local/bin","/usr/bin"].into_iter().map(PathBuf::from));
-    if let Some(home)=std::env::var_os("HOME").map(PathBuf::from) {
+    #[cfg(windows)]
+    {
+        if let Some(appdata)=std::env::var_os("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local)=std::env::var_os("LOCALAPPDATA") {
+            let local=PathBuf::from(local);
+            dirs.push(local.join("Programs").join("nodejs"));
+            dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+        }
+        if let Some(programs)=std::env::var_os("ProgramFiles") {
+            dirs.push(PathBuf::from(programs).join("nodejs"));
+        }
+    }
+    if let Some(home)=std::env::var_os("HOME").or_else(||std::env::var_os("USERPROFILE")).map(PathBuf::from) {
         for sub in [".local/bin",".cargo/bin",".bun/bin",".npm-global/bin",".local/share/mise/shims",
                     ".volta/bin",".asdf/shims",".nix-profile/bin"] {
             dirs.push(home.join(sub));
         }
     }
-    dirs.into_iter().map(|dir|dir.join(name)).find(|candidate|candidate.is_file())
+    dirs.into_iter().find_map(|dir|resolve_candidate(&dir.join(name)))
+}
+
+#[cfg(not(windows))]
+fn resolve_candidate(path:&Path)->Option<PathBuf> {
+    path.is_file().then(||path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn resolve_candidate(path:&Path)->Option<PathBuf> {
+    // npm installs a POSIX script, .cmd and .ps1 with the same basename.
+    // Never choose the extensionless POSIX script on Windows.
+    if let Some(ext)=path.extension().and_then(|x|x.to_str()) {
+        if ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("cmd") {
+            return path.is_file().then(||path.to_path_buf());
+        }
+        return None;
+    }
+    ["exe","cmd"].into_iter().find_map(|ext| {
+        let mut candidate=path.as_os_str().to_os_string();
+        candidate.push(".");
+        candidate.push(ext);
+        let candidate=PathBuf::from(candidate);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+// Resolve standard npm's quoted %dp0% or %~dp0 Node entry without
+// interpreting arbitrary batch code or forwarding email text via cmd.exe.
+#[cfg(any(windows,test))]
+fn npm_shim_entry(shim:&Path)->Result<PathBuf> {
+    let root=shim.parent().context("npm shim has no parent")?.canonicalize()?;
+    let modules=root.join("node_modules").canonicalize()
+        .context("npm shim has no adjacent node_modules")?;
+    if !modules.starts_with(&root) {bail!("npm shim node_modules escapes the installation directory");}
+    if std::fs::metadata(shim)?.len()>128*1024 {bail!("npm shim is too large");}
+    let source=std::fs::read_to_string(shim)?;
+    let mut entries=std::collections::BTreeSet::new();
+    for token in source.split('"') {
+        let normalized=token.replace('\\',"/");
+        let lower=normalized.to_ascii_lowercase();
+        let relative=if lower.starts_with("%dp0%/node_modules/") {
+            &normalized["%dp0%/node_modules/".len()..]
+        } else if lower.starts_with("%~dp0/node_modules/") {
+            &normalized["%~dp0/node_modules/".len()..]
+        } else if lower.starts_with("%~dp0node_modules/") {
+            &normalized["%~dp0node_modules/".len()..]
+        } else {continue;};
+        let rel=Path::new(relative);
+        if rel.components().any(|part|!matches!(part,std::path::Component::Normal(_))) {continue;}
+        let Ok(entry)=modules.join(rel).canonicalize() else {continue;};
+        if entry.starts_with(&modules) && entry.is_file()
+            && entry.extension().and_then(|x|x.to_str()).is_some_and(|x|
+                matches!(x.to_ascii_lowercase().as_str(),"js"|"mjs"|"cjs")) {
+            entries.insert(entry);
+        }
+    }
+    if entries.len()!=1 {bail!("unsupported or ambiguous npm .cmd shim; configure a native executable");}
+    Ok(entries.into_iter().next().expect("one entry"))
+}
+
+/// Construct an actual child process; avoid cmd.exe/PowerShell for user prompts.
+pub fn command_for(executable:&Path)->Result<Command> {
+    #[cfg(windows)]
+    {
+        let ext=executable.extension().and_then(|x|x.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("cmd") {
+            let entry=npm_shim_entry(executable)?;
+            let adjacent=executable.parent().context("npm shim has no parent")?.join("node.exe");
+            let node=if adjacent.is_file(){adjacent}else{
+                resolve_name("node.exe").context("Node.js executable not found for npm Agent")?
+            };
+            let mut cmd=Command::new(node);
+            cmd.arg(entry).creation_flags(0x08000000); // CREATE_NO_WINDOW
+            return Ok(cmd);
+        }
+        if !ext.eq_ignore_ascii_case("exe") {bail!("unsupported Windows command type");}
+    }
+    #[cfg(windows)]
+    {
+        let mut cmd=Command::new(executable);
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        return Ok(cmd);
+    }
+    #[cfg(not(windows))]
+    Ok(Command::new(executable))
 }
 
 /// Resolve the executable EMA would launch for this Agent: honour a
@@ -61,13 +161,13 @@ pub async fn execute(db:Arc<Database>,cfg:&Settings,job:&Job,session:&Session)->
     if !path.is_dir() {bail!("working directory is unavailable");}
     let executable=resolve(&session.agent,cfg)
         .with_context(||format!("{} CLI not found. Install it or configure a supported executable.",session.agent))?;
-    let mut cmd=Command::new(&executable);
+    let mut cmd=command_for(&executable)?;
     if session.agent=="opencode" {
         // Fresh tasks (no native session yet) start a new OpenCode session;
         // the JSON event stream carries the new session ID which we persist
         // for later continuations.
         if let Some(id)=session.agent_session.as_deref() {
-            let mut list=Command::new(&executable);
+            let mut list=command_for(&executable)?;
             list.args(["session","list","--format","json","--max-count","10000"])
                 .current_dir(&path).stdin(Stdio::null()).kill_on_drop(true);
             for key in ["EMA_MAIL_PASSWORD","EMA_ROUTER_API_KEY","EMA_MAIL_ACCESS_CODE"]{list.env_remove(key);}
@@ -251,4 +351,62 @@ fn latest_session_file(dir: &Path) -> Option<String> {
         })
         .max_by_key(|(_, m)| m.clone().unwrap_or(std::time::SystemTime::UNIX_EPOCH))
         .map(|(p, _)| p.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod windows_launcher_tests {
+    use super::*;
+    fn tmp()->PathBuf {
+        let path=std::env::temp_dir().join(format!("ema-shim-test-{}",uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();path
+    }
+    #[test]
+    fn npm_shim_resolves_only_a_single_local_node_entry() {
+        let root=tmp();
+        let target=root.join("node_modules").join("pkg").join("entry.mjs");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target,"// fixture").unwrap();
+        let shim=root.join("pi.cmd");
+        std::fs::write(&shim,r#""%_prog%" "%dp0%\node_modules\pkg\entry.mjs" %*"#).unwrap();
+        assert_eq!(npm_shim_entry(&shim).unwrap(),target.canonicalize().unwrap());
+        std::fs::write(&shim,r#""node" "%dp0%\node_modules\..\outside.js" %*"#).unwrap();
+        std::fs::write(root.join("outside.js"),"// must not resolve").unwrap();
+        assert!(npm_shim_entry(&shim).is_err());
+        std::fs::write(&shim,r#"echo untrusted batch"#).unwrap();
+        assert!(npm_shim_entry(&shim).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_npm_launcher_passes_prompt_as_one_literal_argument() {
+        let root=tmp();
+        let node=root.join("node.exe");
+        let entry=root.join("node_modules").join("pkg").join("entry.js");
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&node,"fixture").unwrap();
+        std::fs::write(&entry,"// fixture").unwrap();
+        let shim=root.join("pi.cmd");
+        std::fs::write(&shim,r#""%_prog%" "%dp0%\node_modules\pkg\entry.js" %*"#).unwrap();
+        let prompt=r#"hello & whoami | echo %PATH% ^ "quoted""#;
+        let mut cmd=command_for(&shim).unwrap();
+        cmd.arg("--").arg(prompt);
+        assert_eq!(cmd.as_std().get_program(),node.as_os_str());
+        let args:Vec<_>=cmd.as_std().get_args().collect();
+        assert_eq!(args[0],entry.canonicalize().unwrap().as_os_str());
+        assert_eq!(args[1],std::ffi::OsStr::new("--"));
+        assert_eq!(args[2],std::ffi::OsStr::new(prompt));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_resolution_prefers_exe_then_cmd_over_extensionless_shell() {
+        let root=tmp();let base=root.join("codex");
+        std::fs::write(&base,"#!/bin/sh").unwrap();
+        assert!(resolve_candidate(&base).is_none());
+        let shim=base.with_extension("cmd");std::fs::write(&shim,"fixture").unwrap();
+        assert_eq!(resolve_candidate(&base),Some(shim));
+        let exe=base.with_extension("exe");std::fs::write(&exe,"fixture").unwrap();
+        assert_eq!(resolve_candidate(&base),Some(exe));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
