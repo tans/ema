@@ -26,36 +26,36 @@
     <section class="hero wrap">
       <div class="hero-copy">
         <div class="eyebrow"><span class="dot"></span> YOUR PERSONAL AGENT · 开源 Alpha</div>
-        <h1>一台主机，<br>一个<span> Agent 邮箱。</span></h1>
-        <p class="lead">给你的电脑一个自己的邮箱。以后就像给一个人写信一样，把任务交给你的 Agent。它在你的主机上执行，也会用邮件回你。</p>
+        <h1>一台主机，一个邮箱。<br><span>你的个人 Agent。</span></h1>
+        <p class="lead">用你常用的邮箱发任务，主机上的 Agent 执行，再把结果回到同一封邮件。手机和电脑的邮件客户端都能用。</p>
         <div class="actions">
           <a class="primary button" href="https://github.com/tans/ema/releases/latest">下载安装 <span aria-hidden="true">↓</span></a>
           <a class="secondary button" href="#how">三分钟开始 <span aria-hidden="true">→</span></a>
         </div>
         <p class="fine">你的主机 · 你的邮箱 · 你的 Agent</p>
       </div>
-      <div class="hero-demo" aria-label="示例：发送邮件、执行任务、收到结果">
-        <div class="demo-head"><span class="window-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>写信给你的 Agent</span><span class="demo-label">示例</span></div>
+      <div class="hero-demo" aria-label="示例：发送任务邮件、主机执行、收到回信">
+        <div class="demo-head"><span>写信给你的 Agent</span><span class="demo-label">示例</span></div>
         <div class="mail-card">
-          <div class="mail-meta"><span>TO</span> <code>agent@example.com</code></div>
-          <div class="mail-meta"><span>SUBJECT</span> <strong>pi 整理工作</strong></div>
-          <p>帮我整理最近的项目，<br>告诉我哪些事情需要处理。</p>
+          <div class="mail-label"><svg viewBox="0 0 24 20" aria-hidden="true"><rect x="1" y="1" width="22" height="18" rx="3"/><path d="m2 4 10 7L22 4"/></svg> 发出邮件</div>
+          <div class="mail-meta"><span>收件人</span><code>agent@example.com</code></div>
+          <div class="mail-meta"><span>主题</span><strong>pi 整理工作</strong></div>
+          <p>帮我整理最近的项目，告诉我哪些事情需要处理。</p>
         </div>
-        <div class="connector"><span></span><img src="./assets/ema.svg" alt="" width="22" height="22"><span></span></div>
+        <div class="demo-execution"><img src="./assets/ema.svg" alt="" width="21" height="21"><span>你的主机 <span aria-hidden="true">·</span> Pi 执行</span><span class="execution-arrow" aria-hidden="true">↓</span></div>
         <div class="task-card">
-          <div class="task-head"><span class="number">#12</span><img src="./assets/pi.svg" alt="" width="19" height="19"><strong>Pi</strong><span class="status">已完成</span></div>
-          <div class="task-title">整理近期项目</div>
-          <div class="task-info">本机 Agent 执行 · 结果已回信</div>
-          <div class="result"><span class="check" aria-hidden="true">✓</span><span>已整理项目清单和待办。</span></div>
+          <div class="mail-label reply-label"><svg viewBox="0 0 24 20" aria-hidden="true"><rect x="1" y="1" width="22" height="18" rx="3"/><path d="m2 4 10 7L22 4"/></svg> 收到回信 <span class="status">已完成</span></div>
+          <div class="mail-meta"><span>发件人</span><code>agent@example.com</code></div>
+          <div class="mail-meta"><span>主题</span><strong>Re: pi 整理工作</strong></div>
+          <p class="reply-content">已整理项目清单和待办。你可以直接回复这封邮件继续。</p>
         </div>
-        <div class="demo-foot"><span>你的常用邮箱</span><span>它的专属邮箱</span><span>你的主机</span></div>
       </div>
     </section>
 
     <section class="principle wrap" aria-label="设计理念">
       <div><span class="small-title">01 · ONE HOST, ONE EMAIL</span><h2>每台主机都有它的邮箱。</h2></div>
       <p>家里的 Mac、工作电脑、常开的服务器，都可以有自己的 Agent 邮箱。你仍然只用自己的日常邮箱，想让哪台主机工作，就给它写信。当前每台主机使用独立任务收件箱。</p>
-      <figure class="journey"><div class="journey-viewport"><img src="./assets/mail-journey.svg" width="960" height="390" alt="你或 Dot 从 Gmail 发任务邮件给 Agent 的 QQ 邮箱；EMA 在本机接收任务并分发给 Codex 或 Pi，执行结果沿邮件原路回到你。"></div><figcaption>你的 AI 助手发邮件 → 你的 Agent 邮箱收信 → EMA 启动本机 Agent → 结果回信。无需另一套通讯系统。</figcaption></figure>
+      <figure class="journey"><picture><source media="(max-width: 640px)" srcset="./assets/mail-journey-mobile.svg" width="360" height="510"><img loading="lazy" src="./assets/mail-journey.svg" width="960" height="390" alt="你或 Dot 发任务邮件给 Agent 的专属邮箱；EMA 在你的主机上接收并分发给 Codex 或 Pi，结果沿邮件回到你。"></picture><figcaption>你或你的助手发信，专属邮箱收信，你的主机执行并回信。不需要新的通讯软件。</figcaption></figure>
     </section>
 
     <section class="section wrap" id="how">
