@@ -322,14 +322,12 @@ export default function App() {
                 <tbody>{settings.agent_routes.map((route,index) => <tr key={route.agent}>
                   <th scope="row">{route.agent}</th>
                   <td><input className="input input-ghost" aria-label={`${route.agent} prefix`} value={route.prefix} onChange={e => patch({ agent_routes: settings.agent_routes.map((a, i) => i === index ? { ...a, prefix: e.target.value, enabled: true } : a) })}/></td>
-                  <td><select aria-label={`${route.agent} concurrency`} value={settings.agent_concurrency[route.agent] ?? 3}
-                    onChange={e => patch({agent_concurrency:{...settings.agent_concurrency,[route.agent]:Number(e.target.value)}})}>
-                    {Array.from({length:10},(_,i)=>i+1).map(n=><option key={n} value={n}>{n}</option>)}
-                  </select></td>
+                  <td><input className="input input-ghost" type="number" min={1} step={1} aria-label={`${route.agent} concurrency`} value={settings.agent_concurrency[route.agent] ?? 3}
+                    onChange={e => patch({agent_concurrency:{...settings.agent_concurrency,[route.agent]:Number(e.target.value)}})}/></td>
                 </tr>)}</tbody>
               </table>
             </div>
-            <p className="field-hint">{language === "zh-CN" ? "每个 Agent 同时运行的任务数（默认 3，最多 10）；同一会话按顺序执行，本机最多 16 个任务。降低并发不会终止正在运行的任务。" : "Concurrent tasks per Agent (default 3, max 10); tasks in one session run in order, with up to 16 active tasks on this device. Lowering a limit does not stop running tasks."}</p>
+            <p className="field-hint">{language === "zh-CN" ? "每个 Agent 可独立设置同时运行的任务数（默认 3）；同一会话按顺序执行，不另设本机总并发上限。降低并发不会终止正在运行的任务。" : "Concurrent tasks per Agent (default 3); tasks in one session run in order, with no separate device-wide cap. Lowering a limit does not stop running tasks."}</p>
           </>}
         </fieldset>
         {settingsTab !== "updates" && <footer className="settings-footer">

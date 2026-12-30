@@ -202,6 +202,18 @@ impl Gateway {
         }
         // Old clients may still include an EMA-Code. It no longer authorizes
         // execution, but must never reach an Agent or persisted task prompt.
+        // Interrupt commands are scoped by device ID, mailbox and task owner.
+        // They are handled here before any reference-based Agent routing.
+        if let Some(number)=task_query::parse_interrupt(&incoming.subject) {
+            let targeted=incoming.body.trim_start().starts_with("EMA-Device:");
+            if targeted && device::targeted_body(&incoming.body,&self.device_id()?).is_err(){
+                return Ok("wrong_device");
+            }
+            self.database.queue_interrupt_command(&incoming.message_id,&cfg.mail.address,&incoming.sender,
+                &incoming.subject,if targeted{number}else{None},&cfg.language)?;
+            self.outbox_ready.notify_one();
+            return Ok("task_query");
+        }
         // Metadata-only status queries are never handed to an Agent.
         if let Some(query)=task_query::parse(&incoming.subject) {
             if incoming.body.trim_start().starts_with("EMA-Device:") && device::targeted_body(&incoming.body,&self.device_id()?).is_err(){
@@ -384,8 +396,6 @@ impl Gateway {
     }
     async fn job_loop(self: Arc<Self>) {
         // The per-Agent limit is enforced transactionally by the database.
-        // Bound the total number of live workers too, for host stability.
-        const MAX_WORKERS: usize=16;
         let mut workers=tokio::task::JoinSet::new();
         loop {
             while let Some(result)=workers.try_join_next() {
@@ -398,7 +408,7 @@ impl Gateway {
                         tracing::warn!("interruption receipt preparation failed: {err:#}");
                     }
                 }
-                while workers.len()<MAX_WORKERS {
+                loop {
                     let guard=match self.begin_activity() { Ok(guard)=>guard,Err(_)=>break };
                     let cfg=self.settings();
                     if !cfg.enabled { break; }
@@ -427,6 +437,15 @@ impl Gateway {
         let Some(job)=self.database.claim_with_limits(&cfg.agent_concurrency)? else {return Ok(());};
         self.execute_claimed(cfg,job).await
     }
+    /// Local desktop/CLI operation against the currently configured mailbox.
+    pub fn interrupt_task(&self,id:&str)->Result<&'static str>{
+        let _activity=self.begin_activity()?;
+        let cfg=self.settings();
+        let status=self.database.request_interrupt(id,&cfg.mail.address,db::interrupt_reason(&cfg.language))?;
+        if status=="interrupted"{self.queue_interrupted_receipts(&cfg)?;}
+        self.outbox_ready.notify_one();
+        Ok(status)
+    }
     async fn execute_claimed(&self,cfg:Settings,mut job:db::Job)->Result<()> {
         let session = self.database.session(&job.session_id)?;
         if session.cwd.as_deref().is_some_and(|cwd|workspace::is_default_workspace(&self.dir,&cfg.mail.address,&session.owner,cwd)) {
@@ -436,31 +455,48 @@ impl Gateway {
         // One timer for every runner. The execution future wins a simultaneous
         // deadline so an ended job never emits a fresh progress notice.
         let started=tokio::time::Instant::now();
-        let execution=agent::execute(self.database.clone(),cfg.clone(),job.clone(),session.clone());
-        tokio::pin!(execution);
+        let mut execution=Box::pin(agent::execute(self.database.clone(),cfg.clone(),job.clone(),session.clone()));
+        let cancellation=async {
+            loop {
+                if self.database.cancellation_requested(&job.id)? {return Ok::<(),anyhow::Error>(());}
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        };
+        tokio::pin!(cancellation);
         let points=progress::checkpoints(&cfg.progress_minutes);
         let mut next=progress::next_after(&points,0);
         let result=loop {
-            let Some(minute)=next else {break execution.as_mut().await;};
-            let deadline=started+Duration::from_secs(minute*60);
+            let progress_deadline=async move {
+                if let Some(minute)=next {tokio::time::sleep_until(started+Duration::from_secs(minute*60)).await;}
+                else {std::future::pending::<()>().await;}
+            };
             tokio::select! {
                 biased;
-                result=&mut execution => break result,
-                _=tokio::time::sleep_until(deadline) => {
+                cancelled=&mut cancellation => {cancelled?; break None;},
+                result=execution.as_mut() => break Some(result),
+                _=progress_deadline => {
+                    let minute=next.expect("progress deadline requires a checkpoint");
                     let elapsed=started.elapsed().as_secs()/60;
                     if let Err(err)=self.queue_progress(&cfg,&job,elapsed.max(minute)) {
                         tracing::warn!("progress notification failed: {err:#}");
                     }
-                    // A suspended computer may miss several thresholds: coalesce them.
                     next=progress::next_after(&points,elapsed.max(minute));
                 }
             }
         };
+        // Native Agent CLI children are configured kill_on_drop; release this
+        // execution future before freeing the database running slot. External
+        // detached processes or already performed actions cannot be undone.
+        drop(execution);
         let (success, report) = match result {
-            Ok(message) => (true, message),
-            Err(err) => (false, format!("{err:#}")),
+            Some(Ok(message)) => (true, message),
+            Some(Err(err)) => (false, format!("{err:#}")),
+            None => (false, db::interrupt_reason(&cfg.language).to_owned()),
         };
-        self.database.finish(&job.id, success, &report)?;
+        if self.database.finish(&job.id, success, &report)? {
+            self.queue_interrupted_receipts(&cfg)?;
+            return Ok(());
+        }
         // Refresh the native session ID learned while running.
         let session = self.database.session(&job.session_id)?;
         let seconds=started.elapsed().as_secs();
@@ -478,7 +514,8 @@ impl Gateway {
         for job in self.database.interrupted_jobs(&cfg.mail.address)? {
             let session=self.database.session(&job.session_id)?;
             if !cfg.is_allowed(&session.owner){continue;}
-            let summary=text(&cfg.language,"EMA 上次退出时任务尚未完成。结果未知，未自动重新执行。","EMA exited before this task completed. Result unknown; not restarted automatically.");
+            let summary=if self.database.cancellation_requested(&job.id)? {db::interrupt_reason(&cfg.language)}
+                else{text(&cfg.language,"EMA 上次退出时任务尚未完成。结果未知，未自动重新执行。","EMA exited before this task completed. Result unknown; not restarted automatically.")};
             let body=fmt::task_report(&cfg.language,&session,&job.id,summary,text(&cfg.language,"已中断","Interrupted"),&[],"");
             self.database.queue_interruption_reply(&job.id,&job.session_id,&cfg.mail.address,&body,&cfg.language)?;
             self.outbox_ready.notify_one();
@@ -517,6 +554,7 @@ impl Gateway {
         if pending.is_empty() { return Ok(()); }
         let pass = config::secret("mail")?;
         for outgoing in pending {
+            if !self.database.outbox_is_queued(&outgoing.id)?{continue;}
             let live=self.settings();
             if outgoing.kind=="progress" && (!live.enabled || live.mail.address!=cfg.mail.address || !self.database.progress_is_current(&outgoing.id)?) {continue;}
             if outgoing.kind=="device" && !self.database.device_report_current(
@@ -696,6 +734,94 @@ mod mail_regression_tests {
         assert_eq!(gateway.database.stats().unwrap().total_sessions,1);
         drop(gateway);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn interrupt_mail_is_device_owner_scoped_idempotent_and_never_starts_queued_task(){
+        let (gateway,dir)=gateway();
+        let mut cfg=gateway.settings();
+        cfg.enabled=true;
+        cfg.language="en".into();
+        cfg.allowlist.push("other@example.com".into());
+        let owner=cfg.mail.address.clone();
+        let sid=gateway.database.store_inbound("<cancel-first@test>",&owner,None,"pi","_agent_memory",
+            "pi First","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap().unwrap();
+        let session=gateway.database.session(&sid).unwrap();
+        gateway.database.store_inbound("<cancel-next@test>",&owner,Some(&session),"pi","_agent_memory",
+            "Re: pi First","Next",Some(dir.to_str().unwrap()),true,&owner,"Next",None,"en").unwrap();
+        let mut q=incoming("");
+        q.subject="EMA Cancel #1".into();
+        q.message_id="<cancel-missing-device@test>".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        q.body="EMA-Device: another-device".into();q.message_id="<cancel-wrong-device@test>".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"wrong_device");
+        q.body=format!("EMA-Device: {}",gateway.device_id().unwrap());
+        q.message_id="<cancel-not-owner@test>".into();q.sender="other@example.com".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        assert_eq!(gateway.database.stats().unwrap().pending_jobs,2);
+        q.sender=owner.clone();q.message_id="<cancel-ok@test>".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        let first=gateway.database.task_id_for_number(&owner,1).unwrap().unwrap();
+        let detail=gateway.database.task_detail(&owner,&first).unwrap().unwrap();
+        assert_eq!(detail.task.state,"interrupted");
+        assert!(detail.task.started_at.is_none());
+        assert!(detail.mail.iter().any(|v|v.kind=="new_task_ack"&&v.state=="cancelled"));
+        gateway.queue_interrupted_receipts(&cfg).unwrap();
+        gateway.queue_interrupted_receipts(&cfg).unwrap();
+        let pending=gateway.database.pending_outbox(true).unwrap();
+        assert_eq!(pending.iter().filter(|v|v.kind=="result").count(),1);
+        assert_eq!(pending.iter().filter(|v|v.kind=="query"&&v.in_reply_to=="<cancel-ok@test>").count(),1);
+        for ack in pending.iter().filter(|r|r.kind=="resume_ack"){
+            gateway.database.outbox_result(&ack.id,None,0,true,&owner).unwrap();
+        }
+        let next=gateway.database.claim().unwrap().unwrap();
+        assert_eq!(next.id,gateway.database.task_id_for_number(&owner,2).unwrap().unwrap());
+        gateway.database.finish(&next.id,true,"done").unwrap();
+        assert_eq!(gateway.database.request_interrupt(&next.id,&owner,"interrupt").unwrap(),"terminal");
+        assert!(gateway.database.claim().unwrap().is_none());
+        drop(gateway);std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupt_running_native_process_with_terminal_receipt(){
+        use std::os::unix::fs::PermissionsExt;
+        let (gateway,dir)=gateway();
+        let fake=dir.join("fake-codex");
+        std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = --version ]; then exit 0; fi\n/bin/cat >/dev/null\necho $$ > child-pid.txt\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg=gateway.settings();
+        cfg.enabled=true;
+        cfg.language="en".into();
+        cfg.codex_command=fake.to_string_lossy().into_owned();
+        let owner=cfg.mail.address.clone();
+        gateway.database.store_inbound("<running-cancel@test>",&owner,None,"codex","_agent_memory",
+            "codex Run","Do it",Some(dir.to_str().unwrap()),true,&owner,"Do it",None,"en").unwrap();
+        for ack in gateway.database.pending_outbox(true).unwrap(){
+            gateway.database.outbox_result(&ack.id,None,0,true,&owner).unwrap();
+        }
+        let job=gateway.database.claim().unwrap().unwrap();
+        let job_id=job.id.clone();
+        let runner=gateway.clone();
+        let run_cfg=cfg.clone();
+        let worker=tokio::spawn(async move{runner.execute_claimed(run_cfg,job).await});
+        let marker=dir.join("child-pid.txt");
+        for _ in 0..100{
+            if marker.is_file(){break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pid=std::fs::read_to_string(marker).unwrap();
+        assert_eq!(gateway.database.request_interrupt(&job_id,&owner,db::interrupt_reason("en")).unwrap(),"requested");
+        // The slot remains held until the execution worker observes cancellation.
+        assert_eq!(gateway.database.task_detail(&owner,&job_id).unwrap().unwrap().task.state,"running");
+        tokio::time::timeout(Duration::from_secs(5),worker).await.unwrap().unwrap().unwrap();
+        assert_eq!(gateway.database.task_detail(&owner,&job_id).unwrap().unwrap().task.state,"interrupted");
+        for _ in 0..100{
+            if !std::process::Command::new("kill").args(["-0",pid.trim()]).output().unwrap().status.success(){break;}
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!std::process::Command::new("kill").args(["-0",pid.trim()]).output().unwrap().status.success());
+        assert_eq!(gateway.database.pending_outbox(true).unwrap().iter().filter(|v|v.kind=="result").count(),1);
+        drop(gateway);std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn task_queries_are_numbered_scoped_and_not_agent_jobs(){

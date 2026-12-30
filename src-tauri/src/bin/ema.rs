@@ -3,13 +3,14 @@ use ema_core::local_cli::{self, Command, Response};
 use serde_json::json;
 use std::{path::Path, process::ExitCode, time::{Duration, Instant}};
 
-const HELP: &str = "EMA local CLI (read-only)
+const HELP: &str = "EMA local CLI
 Usage:
   ema --version
   ema status [--json]
   ema agents list [--json]
   ema tasks list [--state active|all|history|queued|running|awaiting_directory|completed|failed|interrupted|resolved] [--search TEXT] [--offset N] [--json]
   ema tasks show <number> [--json]
+  ema tasks cancel <number> [--json]
   ema tasks wait <number> [--timeout SECONDS] [--json]
   ema --help
 --output json is equivalent to --json. Start EMA Desktop before querying.
@@ -28,6 +29,7 @@ fn parse(args: &[String]) -> Result<Action,String> {
         ["status"] => Ok(Action::Query(Command::Status)),
         ["agents","list"] => Ok(Action::Query(Command::Agents)),
         ["tasks","show",n] => Ok(Action::Query(Command::Show{number:number(n)?})),
+        ["tasks","cancel",n] => Ok(Action::Query(Command::Cancel{number:number(n)?})),
         ["tasks","wait",n] => Ok(Action::Wait(number(n)?,120)),
         ["tasks","wait",n,"--timeout",s] => {
             let sec=s.parse::<u64>().ok().filter(|x|(1..=3600).contains(x)).ok_or("Timeout must be 1-3600 seconds")?;
@@ -147,10 +149,12 @@ mod tests {
     use super::*;
     fn args(a:&[&str])->Vec<String>{a.iter().map(|s|s.to_string()).collect()}
     #[test]
-    fn commands_are_read_only_and_validate_options(){
+    fn commands_validate_options(){
         assert!(matches!(parse(&args(&["tasks","show","#12"])),Ok(Action::Query(Command::Show{number:12}))));
         assert!(matches!(parse(&args(&["tasks","wait","12","--timeout","2"])),Ok(Action::Wait(12,2))));
         assert!(parse(&args(&["tasks","submit"])).is_err());
+        assert!(matches!(parse(&args(&["tasks","cancel","#12"])),Ok(Action::Query(Command::Cancel{number:12}))));
+        assert!(parse(&args(&["tasks","cancel","0"])).is_err());
         assert!(parse(&args(&["tasks","wait","0"])).is_err());
         assert!(parse(&args(&["tasks","wait","1","--timeout","0"])).is_err());
         assert!(parse(&args(&["tasks","list","--offset","-1"])).is_err());

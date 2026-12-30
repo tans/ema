@@ -64,6 +64,15 @@ fn get_task_detail(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<O
     state.database.task_detail(&cfg.mail.address,&task_id).map_err(|e|e.to_string())
 }
 #[tauri::command]
+fn interrupt_task(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<String,String>{
+    let result=state.interrupt_task(&task_id).map_err(|e|format!("{e:#}"))?;
+    match result{
+        "requested"|"interrupted"|"terminal"=>Ok(result.to_owned()),
+        "unsupported"=>Err("This Agent runs a remote session. Stop it in the Agent itself.".into()),
+        _=>Err("Task not found in the current mailbox.".into()),
+    }
+}
+#[tauri::command]
 fn get_mail_history(state: tauri::State<'_, Arc<Gateway>>, search: String, offset: i64) -> Result<Vec<ema_core::db::MailRecord>, String> {
     state.database.mail_history(&search, offset).map_err(|e| e.to_string())
 }
@@ -198,7 +207,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
             get_device_id,get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
-            get_task_list,get_task_detail,get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
+            get_task_list,get_task_detail,interrupt_task,get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])
         .on_window_event(|window,event| {
             if let WindowEvent::CloseRequested{api,..}=event {

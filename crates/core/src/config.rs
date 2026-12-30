@@ -45,8 +45,7 @@ pub struct AgentRoute {
     #[serde(default = "route_on")]
     pub enabled: bool,
 }
-pub const DEFAULT_AGENT_CONCURRENCY: u8 = 3;
-pub const MAX_AGENT_CONCURRENCY: u8 = 10;
+pub const DEFAULT_AGENT_CONCURRENCY: u32 = 3;
 fn route_on() -> bool { true }
 pub fn default_routes() -> Vec<AgentRoute> {
     vec![
@@ -75,7 +74,7 @@ pub struct Settings {
     pub task_query_admins: Vec<String>,
     pub agent_routes: Vec<AgentRoute>,
     /// Per-Agent maximum running tasks; absent routes inherit three slots.
-    pub agent_concurrency: std::collections::BTreeMap<String,u8>,
+    pub agent_concurrency: std::collections::BTreeMap<String,u32>,
     pub projects: Vec<Project>,
     pub codex_command: String,
     /// Legacy setting retained for config round trips; Agent permissions are native.
@@ -156,8 +155,8 @@ impl Settings {
             if !prefixes.insert(prefix) || !agents.insert(route.agent.as_str()) { bail!("duplicate agent or prefix"); }
         }
         for (agent, limit) in &self.agent_concurrency {
-            if !self.agent_routes.iter().any(|route| &route.agent == agent) || !(1..=MAX_AGENT_CONCURRENCY).contains(limit) {
-                bail!("Agent concurrency must be between 1 and {MAX_AGENT_CONCURRENCY} for a configured Agent");
+            if !self.agent_routes.iter().any(|route| &route.agent == agent) || *limit == 0 {
+                bail!("Agent concurrency must be a positive integer for a configured Agent");
             }
         }
         let mut aliases = std::collections::HashSet::new();
@@ -197,8 +196,8 @@ impl Settings {
         if !path.is_dir() { bail!("project directory unavailable"); }
         Ok(path)
     }
-    pub fn agent_limit(&self, agent: &str) -> u8 {
-        self.agent_concurrency.get(agent).copied().unwrap_or(DEFAULT_AGENT_CONCURRENCY).clamp(1, MAX_AGENT_CONCURRENCY)
+    pub fn agent_limit(&self, agent: &str) -> u32 {
+        self.agent_concurrency.get(agent).copied().unwrap_or(DEFAULT_AGENT_CONCURRENCY).max(1)
     }
     pub fn is_allowed(&self, sender: &str) -> bool {
         self.allowlist.iter().any(|s| s.eq_ignore_ascii_case(sender))
@@ -284,8 +283,9 @@ mod agent_concurrency_tests {
         assert_eq!(serde_json::from_str::<Settings>(&encoded).unwrap().agent_limit("codex"),3);
         cfg.agent_concurrency.insert("codex".into(),0);
         assert!(cfg.validate().is_err());
-        cfg.agent_concurrency.insert("codex".into(),11);
-        assert!(cfg.validate().is_err());
+        cfg.agent_concurrency.insert("codex".into(),32);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.agent_limit("codex"),32);
         cfg.agent_concurrency.insert("codex".into(),1);
         cfg.agent_concurrency.insert("not-configured".into(),1);
         assert!(cfg.validate().is_err());

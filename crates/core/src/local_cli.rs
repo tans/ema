@@ -1,4 +1,4 @@
-//! Read-only, same-user interface to the *running* desktop Gateway.
+//! Same-user interface to the *running* desktop Gateway.
 //! The CLI never opens the database, reads mail, or launches an Agent.
 //! Loopback-only rendezvous with a fresh per-process capability in a private file.
 use crate::Gateway;
@@ -28,6 +28,7 @@ pub enum Command {
     Agents,
     List { state: String, search: String, offset: i64 },
     Show { number: i64 },
+    Cancel { number: i64 },
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,7 +133,7 @@ fn read_endpoint(dir: &Path) -> Result<Endpoint> {
     Ok(v)
 }
 
-/// Bounded read-only request. Does not start or restart a desktop process.
+/// Bounded local request. Does not start or restart a desktop process.
 pub fn request(dir: &Path, command: Command) -> Result<Response> {
     let endpoint = read_endpoint(dir)?;
     request_endpoint(&endpoint, command)
@@ -192,6 +193,18 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
             })).collect();
             Ok(Response::success(json!({"rows":rows,"next_offset":if has_more {offset.checked_add(50)} else {None},
                 "counts":{"running":page.running,"queued":page.queued,"waiting":page.waiting,"completed":page.completed,"failed":page.failed,"interrupted":page.interrupted}})))
+        }
+        Command::Cancel { number } => {
+            if number<=0{return Ok(Response::failure("INVALID_ARGUMENT","Task number must be positive"));}
+            let Some(id)=gateway.database.task_id_for_number(mailbox,number)? else{
+                return Ok(Response::failure("TASK_NOT_FOUND","Task not found in the current mailbox"));
+            };
+            let status=gateway.interrupt_task(&id)?;
+            match status{
+                "requested"|"interrupted"|"terminal"=>Ok(Response::success(json!({"display_no":number,"interrupt_status":status}))),
+                "unsupported"=>Ok(Response::failure("UNSUPPORTED","Stop this remote session in the Agent itself")),
+                _=>Ok(Response::failure("TASK_NOT_FOUND","Task not found in the current mailbox")),
+            }
         }
         Command::Show { number } => {
             if number <= 0 { return Ok(Response::failure("INVALID_ARGUMENT","Task number must be positive")); }
@@ -273,6 +286,7 @@ mod tests {
             assert!(p.ok);
             assert_eq!(p.data.unwrap()["rows"].as_array().unwrap().len(),0);
             let missing=request(&path,Command::Show{number:1}).unwrap();
+            assert_eq!(request(&path,Command::Cancel{number:1}).unwrap().error.unwrap().code,"TASK_NOT_FOUND");
             assert_eq!(missing.error.unwrap().code,"TASK_NOT_FOUND");
             let mut endpoint=read_endpoint(&path).unwrap();
             endpoint.token=uuid::Uuid::new_v4().to_string();

@@ -16,8 +16,8 @@ type EventMail={record_id:string;kind:string;state:string;body:string;created_at
 type Detail={task:Task;instruction:string;result:string|null;reply_record_id:string|null;mail:EventMail[];related:Task[]};
 const empty:Page={rows:[],running:0,queued:0,waiting:0,completed:0,failed:0,interrupted:0};
 const copy={
-  "zh-CN":{title:"任务", all:"全部", active:"活跃",history:"历史",running:"运行中",queued:"已排队",waiting:"待补充",completed:"已完成",failed:"失败",interrupted:"已中断",resolved:"已续接",unknown:"未知",legacy:"旧记录",empty:"还没有匹配的任务",loading:"正在加载…",error:"无法读取任务，请刷新重试。",back:"返回任务",previous:"上一页",next:"下一页",received:"受理",started:"启动",finished:"结束",duration:"耗时",directory:"运行目录",instruction:"指令",result:"结果",reason:"失败原因",timeline:"任务时间线",ack:"受理回执",progress:"进度",mailResult:"结果邮件",delivery:"邮件投递",sent:"SMTP 已接受",sending:"待发送",failedMail:"发送失败",cancelledMail:"已取消",attempts:"尝试次数",related:"同一 Agent 会话中的其他任务",raw:"展开邮件正文",unavailable:"暂无结果",noSubject:"无主题",select:"选择任务查看详情",newTask:"继续会话会生成新的任务号",noData:"旧记录时间未知"},
-  en:{title:"Tasks",all:"All",active:"Active",history:"History",running:"Running",queued:"Queued",waiting:"Awaiting input",completed:"Completed",failed:"Failed",interrupted:"Interrupted",resolved:"Resolved",unknown:"Unknown",legacy:"Legacy",empty:"No matching tasks",loading:"Loading…",error:"Could not load tasks. Refresh to retry.",back:"Back to tasks",previous:"Previous",next:"Next",received:"Received",started:"Started",finished:"Finished",duration:"Elapsed",directory:"Working directory",instruction:"Instruction",result:"Result",reason:"Reason",timeline:"Task timeline",ack:"Receipt",progress:"Progress",mailResult:"Result email",delivery:"Mail delivery",sent:"SMTP accepted",sending:"Pending delivery",failedMail:"Delivery failed",cancelledMail:"Cancelled",attempts:"Attempts",related:"Other tasks in this Agent conversation",raw:"Expand email body",unavailable:"No result yet",noSubject:"No subject",select:"Select a task to view details",newTask:"Continuing creates a new task number",noData:"Legacy timestamp unknown"}
+  "zh-CN":{title:"任务", all:"全部", active:"活跃",history:"历史",running:"运行中",queued:"已排队",waiting:"待补充",completed:"已完成",failed:"失败",interrupted:"已中断",resolved:"已续接",unknown:"未知",legacy:"旧记录",empty:"还没有匹配的任务",loading:"正在加载…",error:"无法读取任务，请刷新重试。",back:"返回任务",previous:"上一页",next:"下一页",received:"受理",started:"启动",finished:"结束",duration:"耗时",directory:"运行目录",instruction:"指令",result:"结果",reason:"失败原因",timeline:"任务时间线",ack:"受理回执",progress:"进度",mailResult:"结果邮件",delivery:"邮件投递",sent:"SMTP 已接受",sending:"待发送",failedMail:"发送失败",cancelledMail:"已取消",attempts:"尝试次数",related:"同一 Agent 会话中的其他任务",raw:"展开邮件正文",unavailable:"暂无结果",noSubject:"无主题",select:"选择任务查看详情",newTask:"继续会话会生成新的任务号",noData:"旧记录时间未知",interrupt:"中断任务",interrupting:"正在中断",confirmInterrupt:"确认中断这项任务？已执行的操作不会撤销。",interruptError:"中断失败",interruptTerminal:"任务已结束"},
+  en:{title:"Tasks",all:"All",active:"Active",history:"History",running:"Running",queued:"Queued",waiting:"Awaiting input",completed:"Completed",failed:"Failed",interrupted:"Interrupted",resolved:"Resolved",unknown:"Unknown",legacy:"Legacy",empty:"No matching tasks",loading:"Loading…",error:"Could not load tasks. Refresh to retry.",back:"Back to tasks",previous:"Previous",next:"Next",received:"Received",started:"Started",finished:"Finished",duration:"Elapsed",directory:"Working directory",instruction:"Instruction",result:"Result",reason:"Reason",timeline:"Task timeline",ack:"Receipt",progress:"Progress",mailResult:"Result email",delivery:"Mail delivery",sent:"SMTP accepted",sending:"Pending delivery",failedMail:"Delivery failed",cancelledMail:"Cancelled",attempts:"Attempts",related:"Other tasks in this Agent conversation",raw:"Expand email body",unavailable:"No result yet",noSubject:"No subject",select:"Select a task to view details",newTask:"Continuing creates a new task number",noData:"Legacy timestamp unknown",interrupt:"Interrupt task",interrupting:"Interrupt requested",confirmInterrupt:"Interrupt this task? Prior actions will not be undone.",interruptError:"Could not interrupt",interruptTerminal:"Task already ended"}
 };
 type T=typeof copy["en"];
 const time=(n:number|null,lang:Lang)=>n===null?"—":new Date(n*1000).toLocaleString(lang,{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
@@ -57,6 +57,20 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
   const [selected,setSelected]=useState<string|null>(null),[detail,setDetail]=useState<Detail|null>(null);
   const [tick,setTick]=useState(0),[replyVersion,setReplyVersion]=useState(0),[loaded,setLoaded]=useState(false);
   const [listError,setListError]=useState(false),[detailError,setDetailError]=useState(false);
+  const [interrupting,setInterrupting]=useState<string|null>(null),[interruptError,setInterruptError]=useState<{id:string;message:string}|null>(null);
+  const interrupt=async(id:string)=>{
+    if(!window.confirm(t.confirmInterrupt))return;
+    setInterrupting(id);setInterruptError(null);
+    try{
+      const result=await invoke<string>("interrupt_task",{taskId:id});
+      if(result==="terminal")setInterruptError({id,message:t.interruptTerminal});
+      if(result!=="requested")setInterrupting(x=>x===id?null:x);
+      setReplyVersion(x=>x+1);
+    }catch(error){
+      setInterruptError({id,message:t.interruptError+": "+String(error)});
+      setInterrupting(x=>x===id?null:x);
+    }
+  };
   useEffect(()=>{const timer=window.setInterval(()=>setTick(v=>v+1),3000);return()=>window.clearInterval(timer)},[]);
   useEffect(()=>{setPage(0)},[search,filter]);
   useEffect(()=>{
@@ -77,6 +91,9 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
     return()=>{current=false};
   },[selected,tick,version,replyVersion]);
   const choose=(id:string)=>{setSelected(id);setDetailError(false)};
+  useEffect(()=>{
+    if(detail&&detail.task.id===interrupting && detail.task.state!=="running"&&detail.task.state!=="queued"&&detail.task.state!=="awaiting_directory")setInterrupting(null);
+  },[detail,interrupting]);
   const now=Math.floor(Date.now()/1000);
   // Keep selected detail mounted even when the task changes filter/page on refresh.
   const shown=detail?.task.id===selected?detail:null;
@@ -106,6 +123,9 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
         {detailError?<p className="history-error">{t.error}</p>:!shown?<p className="history-message">{t.loading}</p>:<>
           <div className="task-detail-header"><span className="task-number">{number(shown.task,t)} · <AgentIcon agent={shown.task.agent}/>{shown.task.agent.toUpperCase()}</span><span className={"task-status "+shown.task.state}>{state(shown.task,t)}</span></div>
           <h2>{shown.task.subject||t.noSubject}</h2>
+          {!!shown.task.mailbox&&["queued","running","awaiting_directory"].includes(shown.task.state)&&
+            <button className="btn btn-sm btn-outline btn-error" type="button" disabled={interrupting===shown.task.id} onClick={()=>void interrupt(shown.task.id)}>{interrupting===shown.task.id?t.interrupting:t.interrupt}</button>}
+          {interruptError?.id===shown.task.id&&<p className="history-error" role="status">{interruptError.message}</p>}
           <div className="task-times"><span>{t.received}: {time(shown.task.created_at,language)}</span><span>{t.started}: {time(shown.task.started_at,language)}</span><span>{t.finished}: {time(shown.task.completed_at,language)}</span><span>{t.duration}: {elapsed(shown.task,now)}</span></div>
           {shown.task.cwd&&<p className="task-directory">{t.directory}: {shown.task.cwd}</p>}
           <p className="task-directory">{t.delivery}: {delivery(shown.task.result_delivery,t)}</p>

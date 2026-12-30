@@ -112,7 +112,7 @@ EMA-Device: <设备ID>
 
 本地 Agent 的完成报告是另一条功能：已有的 Hook 可以将会话简短结果发送到 已配置的 EMA 邮箱。具体支持、隐私说明和安装边界见 [Agent Hooks](AGENT_HOOKS.md)。
 
-## 5. 本机 CLI（只读）
+## 5. 本机 CLI
  
 EMA 桌面端运行时，同一安装包内的 `ema` 命令可让其他本机 Agent 查询工作台，既不发送邮件，也不会开启新的 Agent 或 EMA 实例。macOS 可直接使用 `/Applications/EMA.app/Contents/MacOS/ema`（如安装在其他位置请调整）；Windows 使用安装目录内的 `ema.exe`；Linux 使用包内 `ema`。开发时 `cargo build -p ema-desktop --bin ema`，然后使用 `target/debug/ema`。先启动桌面端；可自愿加入 PATH。
 
@@ -125,7 +125,7 @@ ema tasks show 12 --json
 ema tasks wait 12 --timeout 120 --json
 ```
 
-`--output json` 等同于 `--json`，任务号与工作台和邮件一致；`wait` 只等待、不重试。当前只有只读操作，跨设备仍使用邮件。参见 [CLI Skill](../skills/ema-cli/SKILL.md)。
+`--output json` 等同于 `--json`，任务号与工作台和邮件一致；`wait` 只等待、不重试。`ema tasks cancel 12 --json` 请求中断本机当前邮箱的任务 #12，随后用 `show` 确认终态。跨设备仍使用邮件。参见 [CLI Skill](../skills/ema-cli/SKILL.md)。
 
 ## 6. 常见问题
 
@@ -170,4 +170,11 @@ EMA 默认按任务显示，每个编号只占一行。正在运行、待补充�
 
 ## Per-Agent execution concurrency
 
-Settings → Agent lists each Agent, subject prefix, and concurrency. Each Agent defaults to three concurrent tasks and can be configured from 1–10, up to 16 active worker tasks across this device. Different sessions may run in parallel; queued turns within the same session run in order, and lowering a limit does not cancel running tasks. The mail acceptance acknowledgment must still be sent before an email task becomes eligible for execution. Parallel tasks may touch the same project: avoid concurrent writes to the same files and keep Agent-native permission controls in effect.
+Settings → Agent lists each Agent, subject prefix, and concurrency. Each Agent defaults to three concurrent tasks and can be configured to a positive integer; there is no separate device-wide concurrency cap. Different sessions may run in parallel; queued turns within the same session run in order, and lowering a limit does not cancel running tasks. The mail acceptance acknowledgment must still be sent before an email task becomes eligible for execution. Parallel tasks may touch the same project: avoid concurrent writes to the same files and keep Agent-native permission controls in effect.
+
+## 中断任务
+
+- 任务详情点击「中断任务」，确认后仅中断此任务；历史保留。排队和待补充任务直接停止，运行中的本机 Agent 收到中断请求后停止本次 CLI 执行，再记录为已中断，释放并发槽。同会话其他任务不受影响。
+- 邮件主题：`EMA Cancel 12`，正文第一行：`EMA-Device: <设备ID>`（必填，防止共用邮箱的其他设备也中断 #12）。仅任务的原授权发件人可中断，查询管理员权限不授予中断权。
+- 本机 CLI：`ema tasks cancel 12 --json`。`requested` 表示已请求，尚未确认终态；`interrupted` 表示未执行的任务已中断；`terminal` 表示已经结束，不改变结果。
+- 已执行的文件写入、网络操作等不会撤销；Agent 自己启动的独立进程可能继续运行。Alma 等由外部服务继续执行的运行中会话不能声称已安全中断，需直接在原 Agent 停止。

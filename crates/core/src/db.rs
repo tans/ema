@@ -112,6 +112,10 @@ fn map_task(r:&rusqlite::Row<'_>)->rusqlite::Result<TaskSummary>{
         subject:r.get(4)?,state:r.get(5)?,cwd:r.get(6)?,created_at:r.get(7)?,
         started_at:r.get(8)?,completed_at:r.get(9)?,result_delivery:r.get(10)?})
 }
+pub fn interrupt_reason(language:&str)->&'static str{
+    text(language,"用户已发出中断指令。已执行的操作不会自动撤销；独立启动的进程可能仍在运行。",
+        "Task interrupt requested by user. Prior actions are not rolled back; detached processes may still be running.")
+}
 pub struct Database(pub Mutex<Connection>);
 impl Database {
     pub fn open(path: &Path) -> Result<Self> {
@@ -230,6 +234,9 @@ impl Database {
         drop(jobs_stmt);
         if !jobs_cols.iter().any(|name|name=="ack_outbox_id") {
             c.execute("ALTER TABLE jobs ADD COLUMN ack_outbox_id TEXT",[])?;
+        }
+        if !jobs_cols.iter().any(|name|name=="cancel_requested") {
+            c.execute("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",[])?;
         }
         if !jobs_cols.iter().any(|name|name=="interruption_receipt_pending") {
             c.execute("ALTER TABLE jobs ADD COLUMN interruption_receipt_pending INTEGER NOT NULL DEFAULT 0",[])?;
@@ -598,7 +605,7 @@ impl Database {
     /// Claim an eligible task atomically. A blocked Agent or session must not
     /// head-of-line block an independent task, and its quota is counted across
     /// all running tasks, not only those started by the current loop.
-    pub fn claim_with_limits(&self, limits: &std::collections::BTreeMap<String,u8>) -> Result<Option<Job>> {
+    pub fn claim_with_limits(&self, limits: &std::collections::BTreeMap<String,u32>) -> Result<Option<Job>> {
         let mut c = self.lock()?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let found = {
@@ -615,7 +622,7 @@ impl Database {
             let mut candidate=None;
             for row in rows {
                 let (job,agent,running)=row?;
-                let limit=i64::from(limits.get(&agent).copied().unwrap_or(crate::config::DEFAULT_AGENT_CONCURRENCY).clamp(1, crate::config::MAX_AGENT_CONCURRENCY));
+                let limit=i64::from(limits.get(&agent).copied().unwrap_or(crate::config::DEFAULT_AGENT_CONCURRENCY).max(1));
                 if running<limit { candidate=Some(job); break; }
             }
             candidate
@@ -636,14 +643,61 @@ impl Database {
             VALUES(?1,strftime('%s','now'),?2,?3)",params![job_id,kind,summary])?;
         Ok(())
     }
-    pub fn finish(&self, job_id: &str, ok: bool, result: &str) -> Result<()> {
+    /// Cancellation and normal completion linearize in the same database.
+    /// An in-flight job retains its running slot until the worker has stopped.
+    fn interrupt_in(tx:&rusqlite::Transaction<'_>, id:&str, mailbox:&str, owner:Option<&str>, reason:&str)->Result<&'static str>{
+        let scope=mailbox.trim().to_ascii_lowercase();
+        if scope.is_empty(){return Ok("not_found");}
+        let own=owner.map(|v|v.trim().to_ascii_lowercase());
+        let found:Option<(String,String)>=tx.query_row(
+            "SELECT j.state,s.agent FROM jobs j JOIN sessions s ON s.id=j.session_id
+             WHERE j.id=?1 AND j.task_mailbox=?2 AND (?3 IS NULL OR j.task_owner=?3)",
+             params![id,scope,own],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((state,agent))=found else{return Ok("not_found");};
+        if state=="running" {
+            // The Alma bridge may leave a remote thread running after its local process exits.
+            if agent=="alma"{return Ok("unsupported");}
+            tx.execute("UPDATE jobs SET cancel_requested=1,result=?2 WHERE id=?1 AND cancel_requested=0",params![id,reason])?;
+            tx.execute("UPDATE outbox SET state='cancelled' WHERE job_id=?1 AND kind='progress' AND state='queued'",[id])?;
+            return Ok("requested");
+        }
+        if matches!(state.as_str(),"queued"|"awaiting_directory"){
+            tx.execute("UPDATE jobs SET state='interrupted',cancel_requested=1,completed_at=strftime('%s','now'),
+                result=?2,interruption_receipt_pending=1 WHERE id=?1",params![id,reason])?;
+            tx.execute("UPDATE outbox SET state='cancelled' WHERE state='queued' AND (id=(SELECT ack_outbox_id FROM jobs WHERE id=?1)
+                OR (job_id=?1 AND kind='progress'))",[id])?;
+            return Ok("interrupted");
+        }
+        Ok("terminal")
+    }
+    pub fn request_interrupt(&self,id:&str,mailbox:&str,reason:&str)->Result<&'static str>{
+        let mut c=self.lock()?;
+        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result=Self::interrupt_in(&tx,id,mailbox,None,reason)?;
+        tx.commit()?;
+        Ok(result)
+    }
+    pub fn cancellation_requested(&self,id:&str)->Result<bool>{
+        Ok(self.lock()?.query_row("SELECT cancel_requested FROM jobs WHERE id=?1",[id],|r|r.get(0))?)
+    }
+    pub fn outbox_is_queued(&self,id:&str)->Result<bool>{
+        Ok(self.lock()?.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='queued')",[id],|r|r.get(0))?)
+    }
+    /// Returns true when an explicit interrupt won the race with completion.
+    pub fn finish(&self, job_id: &str, ok: bool, result: &str) -> Result<bool> {
         let mut c=self.lock()?;
         let tx=c.transaction()?;
-        tx.execute("UPDATE jobs SET state=?1,completed_at=strftime('%s','now'),result=?2
-            WHERE id=?3", params![if ok {"completed"} else {"failed"},result,job_id])?;
+        let cancelled:bool=tx.query_row("SELECT cancel_requested FROM jobs WHERE id=?1",[job_id],|r|r.get(0))?;
+        if cancelled {
+            tx.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1
+                WHERE id=?1 AND state='running'",[job_id])?;
+        } else {
+            tx.execute("UPDATE jobs SET state=?1,completed_at=strftime('%s','now'),result=?2
+                WHERE id=?3 AND state='running'",params![if ok {"completed"}else{"failed"},result,job_id])?;
+        }
         tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND job_id=?1 AND state='queued'",[job_id])?;
         tx.commit()?;
-        Ok(())
+        Ok(cancelled)
     }
     /// Record one failure receipt per incoming Message-ID, even across IMAP retries.
     /// No Agent session is created for unknown/missing execution adapters.
@@ -675,7 +729,7 @@ impl Database {
         let c=self.lock()?;
         // An old task must never be reported using a newly switched mailbox.
         let mut st=c.prepare("SELECT j.id,j.session_id,j.prompt FROM jobs j JOIN outbox a ON a.id=j.ack_outbox_id
-            WHERE j.state='interrupted' AND j.interruption_receipt_pending=1 AND a.sender=?1 AND a.state='sent' ORDER BY j.rowid")?;
+            WHERE j.state='interrupted' AND j.interruption_receipt_pending=1 AND lower(trim(a.sender))=lower(trim(?1)) AND (a.state='sent' OR j.cancel_requested=1) ORDER BY j.rowid")?;
         let rows=st.query_map([mailbox],|r|Ok(Job{id:r.get(0)?,session_id:r.get(1)?,prompt:r.get(2)?}))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -687,7 +741,7 @@ impl Database {
     }
     pub fn progress_is_current(&self,outbox_id:&str)->Result<bool>{
         let c=self.lock()?;
-        let active=c.query_row("SELECT EXISTS(SELECT 1 FROM outbox o JOIN jobs j ON j.id=o.job_id WHERE o.id=?1 AND o.kind='progress' AND o.state='queued' AND j.state='running')",[outbox_id],|r|r.get::<_,bool>(0))?;
+        let active=c.query_row("SELECT EXISTS(SELECT 1 FROM outbox o JOIN jobs j ON j.id=o.job_id WHERE o.id=?1 AND o.kind='progress' AND o.state='queued' AND j.state='running' AND j.cancel_requested=0)",[outbox_id],|r|r.get::<_,bool>(0))?;
         if !active { c.execute("UPDATE outbox SET state='cancelled' WHERE id=?1 AND kind='progress' AND state='queued'",[outbox_id])?; }
         Ok(active)
     }
@@ -697,7 +751,7 @@ impl Database {
         let tx = c.transaction()?;
         if let Some(job)=job_id {
             if kind=="progress" {
-                let active=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND session_id=?2 AND state='running')",params![job,session_id],|r|r.get::<_,bool>(0))?;
+                let active=tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND session_id=?2 AND state='running' AND cancel_requested=0)",params![job,session_id],|r|r.get::<_,bool>(0))?;
                 if !active {return Ok(());}
                 // Do not accumulate an SMTP backlog of stale progress updates.
                 tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND job_id=?1 AND state='queued'",[job])?;
@@ -857,6 +911,40 @@ impl Database {
         tx.commit()?;
         Ok(true)
     }
+    /// Commands never invoke an Agent. Check the owner and mailbox, interrupt,
+    /// deduplicate and queue the command reply in one transaction.
+    pub fn queue_interrupt_command(&self,incoming_mid:&str,mailbox:&str,recipient:&str,subject:&str,
+        number:Option<i64>,language:&str)->Result<bool>{
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let owner=recipient.trim().to_ascii_lowercase();
+        anyhow::ensure!(!scope.is_empty(),"interrupt requires a mailbox");
+        let mut c=self.lock()?;
+        let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.execute("INSERT OR IGNORE INTO task_query_events(mailbox,incoming_mid) VALUES(?1,?2)",params![scope,incoming_mid])?==0{return Ok(false);}
+        let body=if let Some(n)=number{
+            let id:Option<String>=tx.query_row("SELECT id FROM jobs WHERE task_mailbox=?1 AND task_owner=?2 AND display_no=?3",
+                params![scope,owner,n],|r|r.get(0)).optional()?;
+            let result=if let Some(id)=id{
+                Self::interrupt_in(&tx,&id,mailbox,Some(recipient),interrupt_reason(language))?
+            }else{"not_found"};
+            let status=match result{
+                "requested"=>text(language,"已请求中断；待本机 Agent 进程停止后另发结果。","Interrupt requested; a result follows when the local Agent stops."),
+                "interrupted"=>text(language,"已中断，任务未执行。","Interrupted; the task did not run."),
+                "terminal"=>text(language,"任务已结束，无需中断。","Task already ended; no change."),
+                "unsupported"=>text(language,"此运行中的远程会话不支持安全中断，请到 Agent 内停止。","This running remote session cannot be interrupted safely; stop it in the Agent."),
+                _=>text(language,"未找到你在本设备邮箱中的任务。","No matching task owned by you in this device mailbox."),
+            };
+            format!("#{n} · {status}")
+        }else{text(language,"未执行。请发送主题 EMA Cancel <任务号>，正文第一行 EMA-Device: <设备ID>。","No action taken. Use subject EMA Cancel <task number> and first body line EMA-Device: <device ID>.").to_owned()};
+        let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
+        let mid=format!("<ema-cancel-{}@{}>",Uuid::new_v4(),domain);
+        tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,source,sender,created_at,kind)
+            VALUES(?1,?2,?3,?4,?5,?5,?6,'task_query',?7,strftime('%s','now'),'query')",
+            params![Uuid::new_v4().to_string(),mid,recipient,fmt::thread_subject(subject),incoming_mid,fmt::envelope("query",&mid,&body),mailbox])?;
+        tx.execute("UPDATE mail_inbox SET kind='task_query' WHERE message_id=?1 AND lower(mailbox)=?2",params![incoming_mid,scope])?;
+        tx.commit()?;
+        Ok(true)
+    }
     pub fn task_query_current(&self,id:&str,mailbox:&str,allowed:bool,admin:bool)->Result<bool>{
         let c=self.lock()?;
         let valid=allowed && c.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='queued' AND kind='query' AND lower(sender)=lower(?2) AND (source='task_query' OR (source='task_query_admin' AND ?3)))",params![id,mailbox,admin],|r|r.get::<_,bool>(0))?;
@@ -963,6 +1051,17 @@ mod concurrency_tests {
     }
 
     #[test]
+    fn more_than_sixteen_independent_tasks_can_be_claimed(){
+        let dir=std::env::temp_dir().join(format!("ema-large-concurrency-{}",Uuid::new_v4()));
+        let db=Database::open(&dir.join("ema.db")).unwrap();
+        for n in 0..35 {fixture(&db,&format!("s{n}"),"codex",&format!("j{n}"),true);}
+        let limits=BTreeMap::from([("codex".to_owned(),32)]);
+        for _ in 0..32 {assert!(db.claim_with_limits(&limits).unwrap().is_some());}
+        assert!(db.claim_with_limits(&limits).unwrap().is_none());
+        drop(db);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn per_agent_concurrency_respects_session_order_and_ack() {
         let dir=std::env::temp_dir().join(format!("ema-concurrency-{}",Uuid::new_v4()));
         let db=Database::open(&dir.join("ema.db")).unwrap();
@@ -973,7 +1072,7 @@ mod concurrency_tests {
         fixture(&db,"s4","codex","j5",false);
         fixture(&db,"s4","codex","j6",true);
         let mut limits=BTreeMap::from([("codex".to_owned(),2)]);
-        let claim=|limits:&BTreeMap<String,u8>|db.claim_with_limits(limits).unwrap().map(|job|job.id);
+        let claim=|limits:&BTreeMap<String,u32>|db.claim_with_limits(limits).unwrap().map(|job|job.id);
         assert_eq!(claim(&limits).as_deref(),Some("j1"));
         assert_eq!(claim(&limits).as_deref(),Some("j3")); // same session waits
         assert_eq!(claim(&limits).as_deref(),Some("j4")); // independent Pi

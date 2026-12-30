@@ -59,7 +59,7 @@ Codex · Pi · Claude Code · OpenCode · Gemini CLI · OMP · Hermes 等。以�
 
 - [安装与邮箱配置](docs/INSTALL.zh-CN.md)
 - [完整使用指南](docs/USER_GUIDE.md)：工作目录、默认工作空间与 `AGENTS.md` / `MEMORY.md`、设备报到、任务编号、进度、任务工作台
-- [邮件协议](docs/MAIL_FORMAT.md) · [本机只读 CLI](skills/ema-cli/SKILL.md)
+- [邮件协议](docs/MAIL_FORMAT.md) · [本机 CLI](skills/ema-cli/SKILL.md)
 - [Agent Hooks](docs/AGENT_HOOKS.md) · [发布流程](docs/RELEASING.md)
 
 **EMA 为开源软件。** 主机必须开机并保持 EMA 运行；任务使用本机 Agent 的原有权限。仅允许可信发件人，邮件白名单不是强身份认证。主分支开发功能并不一定包含在最新安装包中，请以 [Release](https://github.com/tans/ema/releases/latest) 为准。

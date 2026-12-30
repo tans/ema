@@ -9,6 +9,13 @@ fn number(s:&str)->Option<i64>{
     if raw.is_empty() || !raw.bytes().all(|b|b.is_ascii_digit()){return None;}
     raw.parse::<i64>().ok().filter(|v|*v>0)
 }
+/// Some(None) reserves malformed interrupt subjects; never dispatch them to an Agent.
+pub fn parse_interrupt(subject:&str)->Option<Option<i64>>{
+    let parts=subject.split_whitespace().collect::<Vec<_>>();
+    if parts.len()<2 || !parts[0].eq_ignore_ascii_case("ema") ||
+        !(parts[1].eq_ignore_ascii_case("cancel")||parts[1].eq_ignore_ascii_case("interrupt")){return None;}
+    Some(if parts.len()==3{number(parts[2])}else{None})
+}
 pub fn parse(subject:&str)->Option<Query>{
     let normalized=subject.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
     let parts=normalized.iter().map(String::as_str).collect::<Vec<_>>();
