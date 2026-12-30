@@ -3,6 +3,7 @@ name: Desktop Release
 # Version-driven release: patch (X.Y.Z, Z>0) builds Apple Silicon + Windows x64;
 # minor/major (X.Y.0) builds the complete desktop platform matrix.
 on:
+  # Changes to version/release workflow trigger publication; ordinary commits do not.
   push:
     tags:
       - "v[0-9]*"
