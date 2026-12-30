@@ -593,15 +593,36 @@ impl Database {
         Ok(())
     }
     pub fn claim(&self) -> Result<Option<Job>> {
+        self.claim_with_limits(&std::collections::BTreeMap::new())
+    }
+    /// Claim an eligible task atomically. A blocked Agent or session must not
+    /// head-of-line block an independent task, and its quota is counted across
+    /// all running tasks, not only those started by the current loop.
+    pub fn claim_with_limits(&self, limits: &std::collections::BTreeMap<String,u8>) -> Result<Option<Job>> {
         let mut c = self.lock()?;
-        let tx = c.transaction()?;
-        let found = tx.query_row("SELECT id,session_id,prompt FROM jobs WHERE state='queued'
-            AND (ack_outbox_id IS NULL OR EXISTS(SELECT 1 FROM outbox WHERE outbox.id=jobs.ack_outbox_id AND outbox.state='sent'))
-            ORDER BY rowid ASC LIMIT 1", [], |r| Ok(Job {
-                id:r.get(0)?,session_id:r.get(1)?,prompt:r.get(2)?
-            })).optional()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let found = {
+            let mut st = tx.prepare("SELECT j.id,j.session_id,j.prompt,s.agent,
+                (SELECT COUNT(*) FROM jobs active JOIN sessions a ON a.id=active.session_id
+                 WHERE active.state='running' AND a.agent=s.agent)
+                FROM jobs j JOIN sessions s ON s.id=j.session_id
+                WHERE j.state='queued'
+                AND (j.ack_outbox_id IS NULL OR EXISTS(SELECT 1 FROM outbox o WHERE o.id=j.ack_outbox_id AND o.state='sent'))
+                AND NOT EXISTS(SELECT 1 FROM jobs prior WHERE prior.session_id=j.session_id
+                    AND (prior.state='running' OR (prior.state='queued' AND prior.rowid<j.rowid)))
+                ORDER BY j.rowid ASC")?;
+            let rows = st.query_map([], |r| Ok((Job{id:r.get(0)?,session_id:r.get(1)?,prompt:r.get(2)?},r.get::<_,String>(3)?,r.get::<_,i64>(4)?)))?;
+            let mut candidate=None;
+            for row in rows {
+                let (job,agent,running)=row?;
+                let limit=i64::from(limits.get(&agent).copied().unwrap_or(1).clamp(1,8));
+                if running<limit { candidate=Some(job); break; }
+            }
+            candidate
+        };
         if let Some(ref job)=found {
-            tx.execute("UPDATE jobs SET state='running',started_at=strftime('%s','now') WHERE id=?1", [&job.id])?;
+            let changed=tx.execute("UPDATE jobs SET state='running',started_at=strftime('%s','now') WHERE id=?1 AND state='queued'", [&job.id])?;
+            anyhow::ensure!(changed==1,"queued job was already claimed");
         }
         tx.commit()?;
         Ok(found)
@@ -903,5 +924,54 @@ impl Database {
             received_messages:c.query_row("SELECT COUNT(*) FROM messages WHERE direction='in'",[],|r|r.get(0))?,
             last_activity:c.query_row("SELECT MAX(time) FROM (SELECT created_at AS time FROM messages UNION ALL SELECT created_at AS time FROM hook_events)",[],|r|r.get(0))?,
         })
+    }
+}
+
+#[cfg(test)]
+mod concurrency_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn fixture(db:&Database,session:&str,agent:&str,job:&str,ack:bool){
+        let c=db.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO sessions(id,owner,agent,project,subject,root_mid,last_mid,created_at) VALUES(?1,'tester@example.com',?2,'test','fixture',?1,?1,0)",params![session,agent]).unwrap();
+        let ack_id=if ack{None}else{Some(format!("ack-{job}"))};
+        if let Some(ref id)=ack_id{
+            c.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,state) VALUES(?1,?1,'tester@example.com','ack','','','','queued')",[id]).unwrap();
+        }
+        c.execute("INSERT INTO jobs(id,session_id,prompt,state,ack_outbox_id,task_mailbox,task_owner,task_subject) VALUES(?1,?2,'fixture','queued',?3,'test@example.com','tester@example.com','fixture')",params![job,session,ack_id]).unwrap();
+    }
+
+    #[test]
+    fn per_agent_concurrency_respects_session_order_and_ack() {
+        let dir=std::env::temp_dir().join(format!("ema-concurrency-{}",Uuid::new_v4()));
+        let db=Database::open(&dir.join("ema.db")).unwrap();
+        fixture(&db,"s1","codex","j1",true);
+        fixture(&db,"s1","codex","j2",true);
+        fixture(&db,"s2","codex","j3",true);
+        fixture(&db,"s3","pi","j4",true);
+        fixture(&db,"s4","codex","j5",false);
+        fixture(&db,"s4","codex","j6",true);
+        let mut limits=BTreeMap::from([("codex".to_owned(),2)]);
+        let claim=|limits:&BTreeMap<String,u8>|db.claim_with_limits(limits).unwrap().map(|job|job.id);
+        assert_eq!(claim(&limits).as_deref(),Some("j1"));
+        assert_eq!(claim(&limits).as_deref(),Some("j3")); // same session waits
+        assert_eq!(claim(&limits).as_deref(),Some("j4")); // independent Pi
+        assert_eq!(claim(&limits),None);
+        limits.insert("codex".into(),1);
+        db.finish("j1",true,"ok").unwrap();
+        assert_eq!(claim(&limits),None); // lowering does not stop j3
+        db.finish("j3",true,"ok").unwrap();
+        assert_eq!(claim(&limits).as_deref(),Some("j2"));
+        db.finish("j2",true,"ok").unwrap();
+        assert_eq!(claim(&limits),None); // unsent ACK blocks prior and later turn
+        db.outbox_result("ack-j5",None,0,true,"test@example.com").unwrap();
+        assert_eq!(claim(&limits).as_deref(),Some("j5"));
+        db.finish("j5",true,"ok").unwrap();
+        assert_eq!(claim(&limits).as_deref(),Some("j6"));
+        db.finish("j6",true,"ok").unwrap();
+        db.finish("j4",true,"ok").unwrap();
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

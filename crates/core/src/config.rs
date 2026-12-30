@@ -72,6 +72,8 @@ pub struct Settings {
     /// Explicit subset of allowed senders permitted to query all local mailbox tasks.
     pub task_query_admins: Vec<String>,
     pub agent_routes: Vec<AgentRoute>,
+    /// Per-Agent maximum running tasks; absent routes inherit one slot.
+    pub agent_concurrency: std::collections::BTreeMap<String,u8>,
     pub projects: Vec<Project>,
     pub codex_command: String,
     /// Legacy setting retained for config round trips; Agent permissions are native.
@@ -88,7 +90,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: "zh-CN".into(), mail: MailSettings::default(), router: RouterSettings::default(),
-            allowlist: Vec::new(), task_query_admins: Vec::new(), agent_routes: default_routes(), projects: Vec::new(), codex_command: "codex".into(),
+            allowlist: Vec::new(), task_query_admins: Vec::new(), agent_routes: default_routes(), agent_concurrency: Default::default(), projects: Vec::new(), codex_command: "codex".into(),
             workspace_write: false, poll_seconds: 30, progress_minutes: vec![5, 20, 60],
             enabled: false, onboarding_completed: false,
             presence_recipient: String::new(), device_name: String::new(),
@@ -151,6 +153,11 @@ impl Settings {
             }
             if !prefixes.insert(prefix) || !agents.insert(route.agent.as_str()) { bail!("duplicate agent or prefix"); }
         }
+        for (agent, limit) in &self.agent_concurrency {
+            if !self.agent_routes.iter().any(|route| &route.agent == agent) || !(1..=8).contains(limit) {
+                bail!("Agent concurrency must be between 1 and 8 for a configured Agent");
+            }
+        }
         let mut aliases = std::collections::HashSet::new();
         for p in &self.projects {
             if p.alias.is_empty() || !p.alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -187,6 +194,9 @@ impl Settings {
         let path = project.path.canonicalize()?;
         if !path.is_dir() { bail!("project directory unavailable"); }
         Ok(path)
+    }
+    pub fn agent_limit(&self, agent: &str) -> u8 {
+        self.agent_concurrency.get(agent).copied().unwrap_or(1).clamp(1,8)
     }
     pub fn is_allowed(&self, sender: &str) -> bool {
         self.allowlist.iter().any(|s| s.eq_ignore_ascii_case(sender))
@@ -254,4 +264,25 @@ pub fn save_secret(name: &str, value: &str) -> Result<()> {
     })();
     if result.is_err() { let _ = fs::remove_file(&tmp); }
     result
+}
+
+#[cfg(test)]
+mod agent_concurrency_tests {
+    use super::*;
+    #[test]
+    fn legacy_defaults_and_bounds() {
+        let mut cfg:Settings=serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.agent_limit("codex"),1);
+        cfg.agent_concurrency.insert("codex".into(),3);
+        cfg.validate().unwrap();
+        let encoded=serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&encoded).unwrap().agent_limit("codex"),3);
+        cfg.agent_concurrency.insert("codex".into(),0);
+        assert!(cfg.validate().is_err());
+        cfg.agent_concurrency.insert("codex".into(),9);
+        assert!(cfg.validate().is_err());
+        cfg.agent_concurrency.insert("codex".into(),1);
+        cfg.agent_concurrency.insert("not-configured".into(),1);
+        assert!(cfg.validate().is_err());
+    }
 }

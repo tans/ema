@@ -167,3 +167,7 @@ EMA 在实际开始任务后，默认于第 5、20、60 分钟发出简短进度
 ### 桌面任务工作台
 
 EMA 默认按任务显示，每个编号只占一行。正在运行、待补充和排队任务优先，状态筛选和编号搜索直接查询本机账本。点击任务可查看执行结果、耗时、受理/进度/结果邮件投递状态和时间线，也可以续接已绑定的原生 Agent 会话（新指令产生新任务编号）。旧邮件记录仍可从「邮件日志」查看，设备报到和查询回信不会创建执行任务。历史时间或归属缺失时会明确标为旧记录。
+
+## Per-Agent execution concurrency
+
+Settings → Agent lists each Agent, subject prefix, and concurrency. Each Agent defaults to one task at a time and can be configured from 1–8, up to 16 active worker tasks across this device. Different sessions may run in parallel; queued turns within the same session run in order, and lowering a limit does not cancel running tasks. The mail acceptance acknowledgment must still be sent before an email task becomes eligible for execution. Parallel tasks may touch the same project: avoid concurrent writes to the same files and keep Agent-native permission controls in effect.

@@ -38,6 +38,9 @@ jobs:
       - name: Test local CLI round trip
         if: matrix.platform == 'windows-latest'
         run: cargo test -p ema-core --lib local_cli::tests::read_only_cli_real_round_trip --locked
+      - name: Test per-Agent concurrency and session ordering
+        if: matrix.platform == 'windows-latest'
+        run: cargo test -p ema-core --lib concurrency_tests --locked
       - name: Test core mail and device routing
         if: matrix.platform == 'macos-latest'
         run: cargo test -p ema-core --lib --locked

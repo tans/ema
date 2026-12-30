@@ -383,20 +383,51 @@ impl Gateway {
         Ok(if stored.is_none() { "duplicate" } else if enqueue { "queued" } else { "awaiting_directory" })
     }
     async fn job_loop(self: Arc<Self>) {
+        // The per-Agent limit is enforced transactionally by the database.
+        // Bound the total number of live workers too, for host stability.
+        const MAX_WORKERS: usize=16;
+        let mut workers=tokio::task::JoinSet::new();
         loop {
+            while let Some(result)=workers.try_join_next() {
+                if let Err(err)=result { tracing::error!("task worker terminated: {err:#}"); }
+            }
             let cfg = self.settings();
             if cfg.enabled {
-                if let Err(err) = self.work_once(cfg).await {
-                    tracing::error!("task runner error: {err:#}");
+                if let Ok(_activity)=self.begin_activity() {
+                    if let Err(err)=self.queue_interrupted_receipts(&cfg) {
+                        tracing::warn!("interruption receipt preparation failed: {err:#}");
+                    }
+                }
+                while workers.len()<MAX_WORKERS {
+                    let guard=match self.begin_activity() { Ok(guard)=>guard,Err(_)=>break };
+                    let cfg=self.settings();
+                    if !cfg.enabled { break; }
+                    let job=match self.database.claim_with_limits(&cfg.agent_concurrency) {
+                        Ok(Some(job))=>job,
+                        Ok(None)=>break,
+                        Err(err)=>{tracing::error!("task claim failed: {err:#}");break;}
+                    };
+                    let gateway=self.clone();
+                    let cfg=cfg.clone();
+                    workers.spawn(async move {
+                        let _activity=guard;
+                        if let Err(err)=gateway.execute_claimed(cfg,job).await {
+                            tracing::error!("task runner error: {err:#}");
+                        }
+                    });
                 }
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
+    #[cfg(test)]
     async fn work_once(&self, cfg: Settings) -> Result<()> {
-        let _activity = self.begin_activity()?;
+        let _activity=self.begin_activity()?;
         self.queue_interrupted_receipts(&cfg)?;
-        let Some(mut job) = self.database.claim()? else { return Ok(()); };
+        let Some(job)=self.database.claim_with_limits(&cfg.agent_concurrency)? else {return Ok(());};
+        self.execute_claimed(cfg,job).await
+    }
+    async fn execute_claimed(&self,cfg:Settings,mut job:db::Job)->Result<()> {
         let session = self.database.session(&job.session_id)?;
         if session.cwd.as_deref().is_some_and(|cwd|workspace::is_default_workspace(&self.dir,&cfg.mail.address,&session.owner,cwd)) {
             job.prompt.push_str("\n\n");

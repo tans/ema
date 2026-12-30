@@ -176,7 +176,7 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
                 let path = crate::cli::resolve(&route.agent, &cfg);
                 json!({"agent": route.agent,"prefix":route.prefix,"enabled":route.enabled,
                     "command_found":path.is_some(),"path":path,"login_state":"unknown",
-                    "execution_adapter":crate::cli::supports_execution(&route.agent)})
+                    "execution_adapter":crate::cli::supports_execution(&route.agent),"concurrency":cfg.agent_limit(&route.agent)})
             }).collect();
             Ok(Response::success(json!({"agents":items})))
         }

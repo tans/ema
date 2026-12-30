@@ -18,6 +18,7 @@ type AgentRoute = { agent: string; prefix: string; enabled: boolean };
 type Settings = {
   language: string; mail: MailSettings;
   router: { base_url: string; model: string }; agent_routes: AgentRoute[];
+  agent_concurrency: Record<string,number>;
   allowlist: string[]; task_query_admins: string[]; projects: { alias: string; path: string }[];
   codex_command: string;
   workspace_write: boolean; // Legacy config only; Agent permissions use native settings.
@@ -34,6 +35,7 @@ const qqMail = (address: string): MailSettings => ({
 const initial: Settings = {
   language: "zh-CN", mail: qqMail(""), router: { base_url: "https://api.openai.com/v1", model: "" },
   agent_routes: agentNames.map(agent => ({ agent, prefix: agent, enabled: true })),
+  agent_concurrency: {},
   allowlist: [], task_query_admins: [], projects: [], codex_command: "codex", workspace_write: false,
   poll_seconds: 30, progress_minutes: [5, 20, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
 };
@@ -144,7 +146,7 @@ export default function App() {
     invoke<string>("get_device_id").then(setDeviceId).catch(() => setDeviceId(""));
     Promise.all([invoke<Settings>("get_settings"), invoke<boolean>("has_mail_secret")])
       .then(([value, hasSecret]) => {
-        const resolved = { ...value, mail: value.mail.address || value.mail.imap_host ? value.mail : qqMail("") };
+        const resolved = { ...value, agent_concurrency: value.agent_concurrency ?? {}, mail: value.mail.address || value.mail.imap_host ? value.mail : qqMail("") };
         setSettings(resolved); setSavedSettings(resolved);
         setAllowlistText(resolved.allowlist.join("\n"));
         setTestRecipient(resolved.allowlist[0] ?? "");
@@ -314,11 +316,20 @@ export default function App() {
             <label className="switch-line"><span>{t.enabled}</span><input type="checkbox" role="switch" checked={settings.enabled}
               disabled={!savedSettings.allowlist.length || !mailboxReady} onChange={e => patch({ enabled: e.target.checked })}/></label>
             <p className="field-hint">{t.enabledHint}</p>
-            <details className="advanced"><summary>{t.prefixes}</summary><div className="routes">
-              {settings.agent_routes.map((route, index) => <label className="route-row" key={route.agent}><span>{route.agent}</span>
-                <input className="input input-ghost" aria-label={`${route.agent} prefix`} value={route.prefix} onChange={e => patch({ agent_routes: settings.agent_routes.map((a, i) => i === index ? { ...a, prefix: e.target.value, enabled: true } : a) })}/>
-              </label>)}
-            </div><p className="field-hint">{t.prefixHelp}</p></details>
+            <div className="agent-route-table-wrap">
+              <table className="agent-route-table">
+                <thead><tr><th scope="col">Agent</th><th scope="col">{language === "zh-CN" ? "前缀" : "Prefix"}</th><th scope="col">{language === "zh-CN" ? "并发" : "Concurrency"}</th></tr></thead>
+                <tbody>{settings.agent_routes.map((route,index) => <tr key={route.agent}>
+                  <th scope="row">{route.agent}</th>
+                  <td><input className="input input-ghost" aria-label={`${route.agent} prefix`} value={route.prefix} onChange={e => patch({ agent_routes: settings.agent_routes.map((a, i) => i === index ? { ...a, prefix: e.target.value, enabled: true } : a) })}/></td>
+                  <td><select aria-label={`${route.agent} concurrency`} value={settings.agent_concurrency[route.agent] ?? 1}
+                    onChange={e => patch({agent_concurrency:{...settings.agent_concurrency,[route.agent]:Number(e.target.value)}})}>
+                    {Array.from({length:8},(_,i)=>i+1).map(n=><option key={n} value={n}>{n}</option>)}
+                  </select></td>
+                </tr>)}</tbody>
+              </table>
+            </div>
+            <p className="field-hint">{language === "zh-CN" ? "每个 Agent 同时运行的任务数（默认 1，最多 8）；同一会话按顺序执行，本机最多 16 个任务。降低并发不会终止正在运行的任务。" : "Concurrent tasks per Agent (default 1, max 8); tasks in one session run in order, with up to 16 active tasks on this device. Lowering a limit does not stop running tasks."}</p>
           </>}
         </fieldset>
         {settingsTab !== "updates" && <footer className="settings-footer">
