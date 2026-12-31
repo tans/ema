@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#ffffff">
   <title>EMA — 用邮件和你的 Agent 协作</title>
   <link rel="icon" type="image/svg+xml" href="./assets/ema.svg">
-  <link rel="stylesheet" href="./style.css?v=4">
+  <link rel="stylesheet" href="./style.css?v=5">
   <script defer src="./site.js?v=4"></script>
 </head>
 <body>
@@ -90,6 +90,25 @@
         <a class="primary" href="#download">下载 EMA ↓</a>
         <a href="#example">邮件示例 ↓</a>
       </div>
+    </section>
+
+    <section id="devices" aria-labelledby="devices-title">
+      <h2 id="devices-title">多设备组网</h2>
+      <p>按设备邮箱派任务，完成后回信给 Dot。无需中心控制服务器。</p>
+      <figure class="device-map">
+        <div class="device-dispatcher"><strong>ChatGPT Dot</strong><small>邮件调度者</small></div>
+        <svg class="device-branches" viewBox="0 0 600 60" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M300 0V60 M100 60V30Q100 20 110 20H490Q500 20 500 30V60"/>
+          <path class="device-send" d="m94 44 6 6 6-6 m188 0 6 6 6-6 m188 0 6 6 6-6"/>
+          <path class="device-reply" d="m94 38 6-6 6 6 m188 0 6-6 6 6 m188 0 6-6 6 6"/>
+        </svg>
+        <ul class="device-targets" aria-label="设备与各自的示例邮箱">
+          <li><code>mac@<wbr>example.com</code><strong>Mac</strong><small>EMA · 本机 Agent</small></li>
+          <li><code>win@<wbr>example.com</code><strong>Windows</strong><small>EMA · 本机 Agent</small></li>
+          <li><code>linux@<wbr>example.com</code><strong>Linux</strong><small>EMA · 本机 Agent</small></li>
+        </ul>
+        <figcaption class="device-key"><span class="device-send">↓ 发送任务</span><span class="device-reply">↑ 邮件回信</span></figcaption>
+      </figure>
     </section>
 
     <section id="download" aria-labelledby="download-title">
