@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#ffffff">
   <title>EMA — 用邮件和你的 Agent 协作</title>
   <link rel="icon" type="image/svg+xml" href="./assets/ema.svg">
-  <link rel="stylesheet" href="./style.css?v=2">
+  <link rel="stylesheet" href="./style.css?v=3">
   <script defer src="./site.js"></script>
 </head>
 <body>
@@ -25,27 +25,39 @@
 
   <main class="wrap" id="main">
     <section class="hero" aria-labelledby="headline">
-      <h1 id="headline">一台主机，一个邮箱。<br>你的个人 Agent。</h1>
-      <p class="lead">用常用邮箱给主机上的 Agent 发任务。它在你的电脑上执行，再把结果发回同一邮件线程。手机和电脑都能参与。</p>
+      <h1 id="headline">一台主机，一个邮箱。</h1>
+      <p class="lead">给你电脑上的 Agent 发邮件，收任务结果。</p>
+
+      <figure class="flow" role="img" aria-label="ChatGPT Dot、普通邮件和其他调度 Agent 都可以发邮件给 EMA。EMA 是主机邮箱和调度入口，向上派发给 Pi、Codex、Claude Code 等本机 Agent，收到结果后通过邮件回给发指令方。">
+        <p class="flow-label">本机执行 Agent</p>
+        <div class="flow-row flow-executors">
+          <strong><img src="./assets/pi.svg" alt="" width="20" height="20">Pi</strong>
+          <strong><img src="./assets/codex.svg" alt="" width="20" height="20">Codex</strong>
+          <strong><img src="./assets/claude.svg" alt="" width="20" height="20">Claude Code</strong>
+        </div>
+        <div class="flow-junction flow-junction-top"></div>
+        <div class="flow-bridge">
+          <span>派发任务</span><b>↑</b><b>↓</b><span>返回结果</span>
+        </div>
+        <div class="flow-hub">
+          <strong><img src="./assets/ema.svg" alt="" width="30" height="30">EMA</strong>
+          <span>主机邮箱 · 接收与调度</span>
+        </div>
+        <div class="flow-bridge">
+          <span>发出指令</span><b>↑</b><b>↓</b><span>邮件回信</span>
+        </div>
+        <div class="flow-junction flow-junction-bottom"></div>
+        <div class="flow-row flow-sources">
+          <strong>ChatGPT Dot</strong>
+          <strong>普通邮件</strong>
+          <strong>其他调度 Agent</strong>
+        </div>
+        <p class="flow-label">指令方</p>
+      </figure>
+
       <div class="actions">
         <a class="primary" href="#download">下载 EMA ↓</a>
-        <a href="#example">看邮件示例 ↓</a>
-      </div>
-
-      <div class="example" id="example">
-        <div class="example-head">
-          <h2>邮件示例</h2>
-          <div class="copy-controls">
-            <span class="copy-status" id="copy-status" role="status"></span>
-            <button type="button" id="copy-example">复制</button>
-          </div>
-        </div>
-        <pre id="example-text">收件人：agent@example.com
-主题：pi 整理近期项目
-
-帮我整理最近的项目，
-列出需要我处理的事情，不修改文件。</pre>
-        <p class="reply">Pi 执行后会把结果发回邮件线程。直接回复即可继续。</p>
+        <a href="#example">邮件示例 ↓</a>
       </div>
     </section>
 
@@ -86,16 +98,21 @@
         <li><h3>给主机一个邮箱</h3><p>配置专用任务邮箱，将你的日常邮箱加入允许名单，然后开启接收。</p></li>
         <li><h3>发邮件</h3><p>主题以 Agent 前缀加空格开头，例如 <code>pi 整理近期项目</code>。正文写任务，收到结果后可直接回复。</p></li>
       </ol>
-      <p>家里的 Mac、工作电脑或常开的服务器各用独立收件箱。想让哪台主机执行，就给它的邮箱写信。</p>
-      <details class="diagram">
-        <summary>查看邮件流转图</summary>
-        <figure>
-          <picture>
-            <source media="(max-width: 540px)" srcset="./assets/mail-journey-mobile.svg" width="360" height="510">
-            <img loading="lazy" src="./assets/mail-journey.svg" width="960" height="390" alt="你或 Dot 发任务邮件给专属邮箱，主机上的 EMA 将任务交给 Codex 或 Pi，结果沿邮件回到你。">
-          </picture>
-        </figure>
-      </details>
+      <div class="example" id="example">
+        <div class="example-head">
+          <h2>邮件示例</h2>
+          <div class="copy-controls">
+            <span class="copy-status" id="copy-status" role="status"></span>
+            <button type="button" id="copy-example">复制</button>
+          </div>
+        </div>
+        <pre id="example-text">收件人：agent@example.com
+主题：pi 整理近期项目
+
+帮我整理最近的项目，
+列出需要我处理的事情，不修改文件。</pre>
+        <p class="reply">直接回复原邮件即可继续会话。</p>
+      </div>
     </section>
 
     <section id="agents" aria-labelledby="agents-title">
