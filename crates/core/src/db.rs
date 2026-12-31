@@ -1,3 +1,4 @@
+pub(crate) mod steer;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
@@ -117,6 +118,8 @@ pub struct TaskDetail {
     pub task:TaskSummary, pub instruction:String, pub result:Option<String>,
     pub reply_record_id:Option<String>, pub mail:Vec<TaskMailEvent>,
     pub related:Vec<TaskSummary>,
+    pub steer_events: Vec<steer::SteerEvent>,
+    pub can_steer: bool,
 }
 // Keep UUIDs internal; queries are constrained to the current local mailbox.
 #[derive(Debug, Serialize)]
@@ -340,6 +343,8 @@ impl Database {
         }
         // Mark only newly interrupted jobs for a one-time receipt, not historical ones.
         // Never replay an interrupted agent run without human intervention.
+        tx.execute_batch(steer::SCHEMA)?;
+        Self::close_steer_in(&tx,None,crate::steer::Status::Disconnected)?;
         tx.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1 WHERE state='running'",[])?;
         // A historical or unsent progress report is not a current observation after restart.
         tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND state='queued'", [])?;
@@ -608,6 +613,7 @@ impl Database {
     pub fn incoming_result(&self, mailbox: &str, validity: u32, uid: u32, status: &str, detail: &str) -> Result<()> {
         let (kind, reason) = match status {
             "echo" => (Some("echo"), "EMA-generated message; no task or reply"),
+            "steer_unauthorized" => (Some("invalid"), "Steer sender is not allowlisted in the current mailbox"),
             "device_status" => (Some("device"), "Device status inquiry; no task was created"),
             "wrong_device" => (Some("invalid"), "Message targets another device"),
             "ordinary" => (Some("unrelated"), "No recognized Agent prefix or known conversation reference"),
@@ -772,7 +778,8 @@ impl Database {
         let mut related_st=c.prepare(&related_sql)?;
         let related=related_st.query_map(params![task.session_id,id,task.mailbox],map_task)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(TaskDetail{task,instruction,result,reply_record_id,mail,related}))
+        let steer_events = Self::steer_events(&c,id)?;
+        Ok(Some(TaskDetail{task,instruction,result,reply_record_id,mail,related,steer_events,can_steer:false}))
     }
     pub fn mail_history(&self, search: &str, offset: i64) -> Result<Vec<MailRecord>> {
         self.mail_history_filtered(search, offset, &[])

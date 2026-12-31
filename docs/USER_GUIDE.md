@@ -177,6 +177,12 @@ S 和 T 各自从 1 递增，作用域是本机 EMA 数据库及当前收件邮�
 
 Settings → Agent lists each Agent, subject prefix, and concurrency. Each Agent defaults to three concurrent tasks and can be configured to a positive integer; there is no separate device-wide concurrency cap. Different sessions may run in parallel; queued turns within the same session run in order, and lowering a limit does not cancel running tasks. The mail acceptance acknowledgment must still be sent before an email task becomes eligible for execution. Parallel tasks may touch the same project: avoid concurrent writes to the same files and keep Agent-native permission controls in effect.
 
+## 运行中插话
+
+- 任务详情会为已就绪的原生回合显示「插话」，按钮上标出目标 S/T。「结束后继续」仍提交普通续接，按会话顺序排队为新 T。「中断任务」用于停止当前任务。
+- 也可新建主题为 `EMA Steer T12` 的纯文本邮件，正文先写 `EMA-Device: <设备ID>`，下一行写更正内容。使用原任务的授权发件邮箱。回执和原任务时间线会显示接收、Agent 接受和进入回合的各个状态。
+- 原任务已结束或当前 Agent 无法插话时，可主动选择「结束后继续」。目前已验证的原生 CLI 是 Codex 0.180.0，Pi RPC 仍待真实模型验收。
+
 ## 中断任务
 
 - 任务详情点击「中断任务」，确认后仅中断此任务；历史保留。排队和待补充任务直接停止，运行中的本机 Agent 收到中断请求后停止本次 CLI 执行，再记录为已中断，释放并发槽。同会话其他任务不受影响。

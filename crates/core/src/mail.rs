@@ -33,10 +33,19 @@ pub struct FetchedMail {
     pub message: Option<Incoming>,
     pub problem: &'static str,
 }
-fn plaintext(part: &ParsedMail<'_>) -> Result<String> {
+fn plaintext(part: &ParsedMail<'_>, fresh_only: bool) -> Result<String> {
+    if fresh_only {
+        let disposition = part.get_content_disposition();
+        if disposition.disposition == mailparse::DispositionType::Attachment
+            || disposition.params.contains_key("filename") || part.ctype.params.contains_key("name")
+            || part.ctype.mimetype.eq_ignore_ascii_case("message/rfc822")
+        {
+            return Ok(String::new());
+        }
+    }
     if part.ctype.mimetype.eq_ignore_ascii_case("text/plain") { return Ok(part.get_body()?); }
     for sub in &part.subparts {
-        if let Ok(text) = plaintext(sub) { if !text.is_empty() { return Ok(text); } }
+        if let Ok(text) = plaintext(sub,fresh_only) { if !text.is_empty() { return Ok(text); } }
     }
     Ok(String::new())
 }
@@ -98,7 +107,7 @@ fn archive(uid: u32, raw: &[u8]) -> FetchedMail {
     }
     record
 }
-fn parse(uid: u32, raw: &[u8]) -> Result<Incoming> {
+pub(crate) fn parse(uid: u32, raw: &[u8]) -> Result<Incoming> {
     if raw.len() > 256 * 1024 { bail!("incoming mail exceeds 256 KiB"); }
     let parsed = mailparse::parse_mail(raw)?;
     let headers = &parsed.headers;
@@ -120,10 +129,10 @@ fn parse(uid: u32, raw: &[u8]) -> Result<Incoming> {
             .map(|v|["bulk","list","junk"].contains(&v.to_ascii_lowercase().as_str()))
             .unwrap_or(false);
     let ema_kind=headers.get_first_value("X-EMA-Kind").map(|v|v.trim().to_string()).filter(|v|!v.is_empty());
-        let ema_message_id=headers.get_first_value("X-EMA-Message-Id").map(|v|v.trim().to_string()).filter(|v|!v.is_empty());
-        Ok(Incoming{uid,message_id:mid,sender,subject:headers.get_first_value("Subject")
-            .unwrap_or_else(||"Task".into()),body:plaintext(&parsed)?.chars().take(20_000).collect(),
-            references:refs,automated:auto,ema_kind,ema_message_id})
+    let ema_message_id=headers.get_first_value("X-EMA-Message-Id").map(|v|v.trim().to_string()).filter(|v|!v.is_empty());
+    let subject = headers.get_first_value("Subject").unwrap_or_else(||"Task".into());
+    let body = plaintext(&parsed,crate::steer::command(&subject).is_some())?.chars().take(20_000).collect();
+    Ok(Incoming{uid,message_id:mid,sender,subject,body,references:refs,automated:auto,ema_kind,ema_message_id})
 }
 fn connect_imap(c: &MailSettings) -> Result<imap::Client<native_tls::TlsStream<TcpStream>>> {
     let timeout = Duration::from_secs(10);
@@ -238,4 +247,16 @@ pub fn send(c:&MailSettings,pass:&str,o:&Outbound)->Result<()> {
 pub fn redact_smtp_error(error: &str, password: &str) -> String {
     let text = if password.is_empty() { error.to_string() } else { error.replace(password, "[redacted]") };
     text.chars().take(2_000).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn send_self_fixture(c: &MailSettings, pass: &str, subject: &str, body: String) -> Result<()> {
+    anyhow::ensure!(c.address.eq_ignore_ascii_case(&c.username), "test requires the authenticated mailbox as its only recipient");
+    let mailbox: Mailbox = c.address.parse()?;
+    let domain = c.address.split_once('@').context("invalid test mailbox")?.1;
+    let mid = format!("<{}@{domain}>",uuid::Uuid::new_v4());
+    let message = Message::builder().from(mailbox.clone()).to(mailbox).subject(subject)
+        .message_id(Some(mid)).date_now().header(ContentType::TEXT_PLAIN).body(body)?;
+    smtp_transport(c,pass)?.send(&message)?;
+    Ok(())
 }

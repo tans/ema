@@ -20,14 +20,16 @@ EMA 对每一封入站邮件做显式定性（`kind`），决策链顺序如下�
 | `echo` | EMA 自己写的外发邮件的回环（QQ 等会把它投回自家 INBOX） | 命中第 2 节的"EMA 邮件特征"，直接丢弃，不创建任务、不回复 |
 | `unrelated` | 无关邮件 | 无 agent 前缀，且引用链未命中任何已知会话/hook 报告 |
 | `new_task` | 新任务 | 主题以合法的 `agent 前缀 + 空格` 开头，且引用链未命中会话；发件人在 allowlist |
+| `steer` | 对运行中的确切 T 插话 | 显式主题、设备 ID、任务邮箱和原授权发件人匹配，见邮件协议 |
 | `resume_task` | 继续已有会话 | `In-Reply-To`/`References` 中任一 Message-ID 命中 `messages` 表或 `message_aliases` 映射表 → 复用原 session |
 | `invalid` | 被拒绝 | 发件人不在 allowlist / 空正文 / 会话 owner 不匹配 / agent 不可用等，按原错误分类记录，不执行 |
 
 优先级（严格从上到下，先到先得）：
 1. `echo` — EMA 自身特征命中（防止自触发，最高优先级）
-2. 引用链命中（`messages` / `message_aliases`）→ `resume_task`
-3. 主题前缀命中 → `new_task`
-4. 其余 → `unrelated`
+2. 显式设备定向命令（含插话）在普通引用链路由前处理
+3. 引用链命中（`messages` / `message_aliases`）→ `resume_task`
+4. 主题前缀命中 → `new_task`
+5. 其余 → `unrelated`
 
 ## 2. EMA 自身邮件特征（识别 echo / 自己写的邮件）
 
@@ -57,6 +59,7 @@ QQ/腾讯邮箱会把外发邮件的 Message-ID 改写成 `<tencent_xxx@qq.com>`
 |---|---|
 | `new_task_ack` | 新任务入队成功后的回执 |
 | `resume_ack` | 继续任务入队后的回执 |
+| `steer` | 插话请求的 EMA 接收、原生接受、实际进入或拒绝状态 |
 | `progress` | agent 运行中的进度更新（如 "Task still running" / 目录待确认） |
 | `result` | 任务完成/失败的结果邮件 |
 | `error` | 路由错误（前缀可识别但 agent 不支持、未安装等） |

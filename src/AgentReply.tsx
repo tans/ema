@@ -23,7 +23,7 @@ const copy = {
   }
 };
 
-export default function AgentReply({ recordId, language, version, onSubmitted }: { recordId: string; language: "zh-CN" | "en"; version: number; onSubmitted: () => void }) {
+export default function AgentReply({ recordId, language, version, onSubmitted, afterTask = false }: { afterTask?: boolean; recordId: string; language: "zh-CN" | "en"; version: number; onSubmitted: () => void }) {
   const t = copy[language];
   const [context, setContext] = useState<Context | null>(null);
   const [contextId, setContextId] = useState("");
@@ -69,7 +69,7 @@ export default function AgentReply({ recordId, language, version, onSubmitted }:
   const project = context.cwd ? context.cwd.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "" : "";
   return <section className="agent-reply" aria-label={t.title}>
     <div className="reply-heading"><span className="reply-agent"><Terminal size={15}/>{context.agent}</span><strong>{t.title}</strong>
-      {!open && <button type="button" className="btn btn-primary btn-sm" disabled={!!blocked || busyId !== null} onClick={() => setOpen(true)}><CornerUpLeft size={14}/>{t.reply}</button>}</div>
+      {!open && <button type="button" className="btn btn-primary btn-sm" disabled={!!blocked || busyId !== null} onClick={() => setOpen(true)}><CornerUpLeft size={14}/>{afterTask ? (language === "zh-CN" ? "结束后继续" : "Continue after the task") : t.reply}</button>}</div>
     {context.cwd && <p className="reply-context-line">{t.project}：{project || t.unknownDirectory} · {t.directory}：{context.cwd}</p>}
     {blocked && <p className="reply-hint" role="status">{blocked}</p>}
     {open && <form className="reply-compose" onSubmit={event => { event.preventDefault(); void submit(); }}>

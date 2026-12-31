@@ -58,8 +58,12 @@ fn get_session_tasks(state: tauri::State<'_, Arc<Gateway>>, anchor_task: String,
 }
 #[tauri::command]
 fn get_task_detail(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<Option<ema_core::db::TaskDetail>,String>{
-    let cfg=state.settings();
-    state.database.task_detail(&cfg.mail.address,&task_id).map_err(|e|e.to_string())
+    state.task_detail(&task_id).map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn steer_task(state: tauri::State<'_, Arc<Gateway>>, task_id: String, request_id: String, body: String)
+    -> Result<ema_core::SteerStatus, String> {
+    state.steer_task(&task_id,&request_id,&body).map_err(|e| format!("{e:#}"))
 }
 #[tauri::command]
 fn interrupt_task(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<String,String>{
@@ -305,7 +309,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
             get_device_id,get_settings,save_settings,has_mail_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,receiving_status,set_receiving_paused,prepare_first_mail,first_mail_progress,
-            get_task_list,get_session_tasks,get_task_detail,interrupt_task,
+            get_task_list,get_session_tasks,get_task_detail,interrupt_task,steer_task,
             get_mail_history,get_unread_count,mark_mail_read,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])
         .on_window_event(|window,event| {

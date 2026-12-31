@@ -5,6 +5,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
 import AgentReply from "./AgentReply";
+import TaskSteer, { steerState } from "./TaskSteer";
 import "./task-history.css";
 import "./mail-history.css";
 
@@ -14,7 +15,8 @@ type Task={id:string; number:number|null; mailbox:string; agent:string; subject:
 type Group={latest:Task;subject:string};
 type Page={groups:Group[];has_more:boolean;counts:{running:number;queued:number;waiting:number;completed:number;failed:number;interrupted:number}};
 type EventMail={record_id:string;kind:string;state:string;body:string;created_at:number|null;sent_at:number|null;attempts:number};
-type Detail={task:Task;instruction:string;result:string|null;reply_record_id:string|null;mail:EventMail[];related:Task[]};
+type SteerEvent={request_id:string;state:string;created_at:number};
+type Detail={can_steer:boolean;steer_events:SteerEvent[];task:Task;instruction:string;result:string|null;reply_record_id:string|null;mail:EventMail[];related:Task[]};
 const empty:Page={groups:[],has_more:false,counts:{running:0,queued:0,waiting:0,completed:0,failed:0,interrupted:0}};
 const copy={
   "zh-CN":{title:"任务", all:"全部", active:"活跃",history:"历史",running:"运行中",queued:"已排队",waiting:"待补充",completed:"已完成",failed:"失败",interrupted:"已中断",resolved:"已续接",unknown:"未知",legacy:"旧记录",empty:"还没有匹配的任务",loading:"正在加载…",error:"无法读取任务，请刷新重试。",back:"返回任务",previous:"上一页",next:"下一页",received:"受理",started:"启动",finished:"结束",duration:"耗时",directory:"运行目录",instruction:"指令",result:"结果",reason:"失败原因",timeline:"任务时间线",ack:"受理回执",progress:"进度",mailResult:"结果邮件",delivery:"邮件投递",sent:"SMTP 已接受",sending:"待发送",failedMail:"发送失败",cancelledMail:"已取消",attempts:"尝试次数",related:"同一会话的其他任务",latest:"最新",raw:"展开邮件正文",unavailable:"暂无结果",noSubject:"无主题",select:"选择任务查看详情",newTask:"继续会话会生成新的任务号",noData:"旧记录时间未知",interrupt:"中断任务",interrupting:"正在中断",confirmInterrupt:"确认中断这项任务？已执行的操作不会撤销。",interruptError:"中断失败",interruptTerminal:"任务已结束"},
@@ -139,6 +141,8 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
   const counts=[["running",t.running,data.counts.running],["queued",t.queued,data.counts.queued],["awaiting_directory",t.waiting,data.counts.waiting],["completed",t.completed,data.counts.completed],["failed",t.failed+" / "+t.interrupted,data.counts.failed+data.counts.interrupted]] as const;
   const timeline=shown?[
     {key:"instruction",kind:t.instruction,at:shown.task.created_at,rank:0,body:shown.instruction,mail:null as EventMail|null},
+    ...shown.steer_events.map(event=>({key:event.request_id+event.state,
+      kind:steerState(event.state,language),at:event.created_at,rank:3,body:"",mail:null,requestId:event.request_id})),
     ...shown.mail.map(m=>({key:m.record_id,kind:m.kind==="progress"?t.progress:m.kind==="result"?t.mailResult:t.ack,at:m.created_at,rank:m.kind==="progress"?3:m.kind==="result"?5:1,body:m.body,mail:m})),
     ...(shown.task.started_at!==null?[{key:"start",kind:t.started,at:shown.task.started_at,rank:2,body:"",mail:null}]:[]),
     ...(shown.task.completed_at!==null?[{key:"finish",kind:t.finished+" · "+state(shown.task,t),at:shown.task.completed_at,rank:4,body:"",mail:null}]:[])
@@ -176,6 +180,9 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
           <h2>{shown.task.subject||t.noSubject}</h2>
           {!!shown.task.mailbox&&["queued","running","awaiting_directory"].includes(shown.task.state)&&
             <button className="btn btn-sm btn-outline btn-error" type="button" disabled={interrupting===shown.task.id} onClick={()=>void interrupt(shown.task.id)}>{interrupting===shown.task.id?t.interrupting:t.interrupt}</button>}
+          <TaskSteer key={shown.task.id} id={shown.task.id} available={shown.can_steer}
+            target={sessionNumber(shown.task,t)+" · "+number(shown.task,t)} language={language}
+            onSubmitted={()=>setReplyVersion(x=>x+1)}/>
           {interruptError?.id===shown.task.id&&<p className="history-error" role="status">{interruptError.message}</p>}
           <div className="task-times"><span>{t.received}: {time(shown.task.created_at,language)}</span><span>{t.started}: {time(shown.task.started_at,language)}</span><span>{t.finished}: {time(shown.task.completed_at,language)}</span><span>{t.duration}: {elapsed(shown.task,now)}</span></div>
           {shown.task.cwd&&<p className="task-directory">{t.directory}: {shown.task.cwd}</p>}
@@ -184,10 +191,11 @@ export default function TaskHistory({language,search,version}:{language:Lang;sea
           <h3 className="task-section-title">{t.timeline}</h3>
           <div className="task-timeline">{timeline.map(event=><div className="task-event" key={event.key}>
             <div className="task-event-heading"><strong>{event.kind}</strong><time>{event.at===null?t.noData:time(event.at,language)}</time></div>
+            {"requestId" in event&&<div className="task-directory">{language==="zh-CN"?"插话 · 请求 ID":"Steer · Request ID"} {event.requestId}</div>}
             {event.mail&&<div className="task-directory">{t.delivery}: {delivery(event.mail.state,t)} · {t.attempts}: {event.mail.attempts}{event.mail.sent_at!==null?" · "+time(event.mail.sent_at,language):""}</div>}
             {event.body&&<details><summary>{event.mail?t.raw:t.instruction}</summary><Markdown body={event.body}/></details>}
           </div>)}</div>
-          {shown.reply_record_id&&<><p className="task-directory">{t.newTask}</p><AgentReply recordId={shown.reply_record_id} language={language} version={version+replyVersion} onSubmitted={()=>setReplyVersion(x=>x+1)}/></>}
+          {shown.reply_record_id&&<><p className="task-directory">{t.newTask}</p><AgentReply afterTask recordId={shown.reply_record_id} language={language} version={version+replyVersion} onSubmitted={()=>setReplyVersion(x=>x+1)}/></>}
           {!!shown.related.length&&<section><h3 className="task-section-title">{t.related}</h3>{shown.related.map(r=><button className="history-row" key={r.id} onClick={()=>choose(r.id)}><span className="task-row-main"><span className="task-number">{number(r,t)}</span><strong>{r.subject||t.noSubject}</strong><span className={"task-status "+r.state}>{state(r,t)}</span></span></button>)}</section>}
         </>}
       </article>}

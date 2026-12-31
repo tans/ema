@@ -17,6 +17,8 @@ pub mod alma;
 pub mod device;
 pub mod first_mail;
 mod progress;
+mod steer;
+pub use steer::Status as SteerStatus;
 mod receiving_status;
 pub use receiving_status::ReceivingStatus;
 use receiving_status::MailHealth;
@@ -37,6 +39,7 @@ pub struct Gateway {
     activity: Arc<tokio::sync::RwLock<()>>,
     reported: std::sync::Mutex<Option<String>>,
     health: std::sync::Mutex<MailHealth>,
+    steer_runs: steer::Runs,
 }
 impl Gateway {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
@@ -52,6 +55,7 @@ impl Gateway {
             activity: Arc::new(tokio::sync::RwLock::new(())),
             reported: std::sync::Mutex::new(None),
             health: Default::default(),
+            steer_runs: Default::default(),
         }))
     }
     /// Every operation that can receive, send or execute mail holds a shared guard.
@@ -215,9 +219,30 @@ impl Gateway {
             return Ok("echo");
         }
         if incoming.automated { return Ok("automated"); }
+        let steer_command = steer::command(&incoming.subject);
         if !cfg.is_allowed(&incoming.sender) {
             tracing::warn!("mail rejected: unauthorized sender");
-            return Ok("unauthorized");
+            return Ok(if steer_command.is_some() { "steer_unauthorized" } else { "unauthorized" });
+        }
+        if let Some(number) = steer_command {
+            let (header, content) = incoming.body.split_once('\n').unwrap_or((&incoming.body, ""));
+            let body = reply_text(&mail::redact_access_codes(content));
+            let error = match header.strip_prefix("EMA-Device:") {
+                Some(id) if id.trim() != self.device_id()? => Some(SteerStatus::WrongDevice),
+                Some(_) if number.is_some() && !body.is_empty() && body.chars().count() <= steer::LIMIT => None,
+                _ => Some(SteerStatus::Malformed),
+            };
+            let live = self.settings();
+            if !live.enabled || !live.mail.address.eq_ignore_ascii_case(&cfg.mail.address)
+                || !live.is_allowed(&incoming.sender) {
+                return Ok("steer_unauthorized");
+            }
+            self.database.add_steer(db::steer::Submission {
+                mailbox: &cfg.mail.address, request_id: &incoming.message_id, number, local_id: None,
+                sender: Some((&incoming.sender, &incoming.subject)), body: &body, language: &cfg.language, error,
+            }, |job, _| self.steer_runs.ready(job))?;
+            self.outbox_ready.notify_one();
+            return Ok("steer");
         }
         // Old clients may still include an EMA-Code. It no longer authorizes
         // execution, but must never reach an Agent or persisted task prompt.
@@ -471,6 +496,29 @@ impl Gateway {
         self.outbox_ready.notify_one();
         Ok(status)
     }
+    pub fn task_detail(&self, id: &str) -> Result<Option<db::TaskDetail>> {
+        let cfg = self.settings();
+        let Some(mut detail) = self.database.task_detail(&cfg.mail.address,id)? else { return Ok(None); };
+        if cfg.enabled && detail.task.state == "running" && self.steer_runs.ready(id)
+            && detail.task.mailbox.eq_ignore_ascii_case(&cfg.mail.address) && !self.database.cancellation_requested(id)? {
+            detail.can_steer = cfg.is_allowed(&self.database.session(&detail.task.session_id)?.owner);
+        }
+        Ok(Some(detail))
+    }
+
+    pub fn steer_task(&self, id: &str, request_id: &str, body: &str) -> Result<SteerStatus> {
+        let _activity = self.begin_activity()?;
+        let cfg = self.settings();
+        let request_id = format!("desktop:{}", uuid::Uuid::parse_str(request_id)?);
+        let body = body.trim();
+        let error = if body.is_empty() || body.chars().count() > steer::LIMIT { Some(SteerStatus::Malformed) }
+            else if !cfg.enabled { Some(SteerStatus::Unavailable) } else { None };
+        self.database.add_steer(db::steer::Submission {
+            mailbox: &cfg.mail.address, request_id: &request_id, number: None, local_id: Some(id),
+            sender: None, body, language: &cfg.language, error,
+        }, |job, owner| cfg.is_allowed(owner) && self.steer_runs.ready(job))
+    }
+
     async fn execute_claimed(&self,cfg:Settings,mut job:db::Job)->Result<()> {
         let session = self.database.session(&job.session_id)?;
         if job.prompt != first_mail::PROMPT && session.cwd.as_deref()
@@ -481,7 +529,10 @@ impl Gateway {
         // One timer for every runner. The execution future wins a simultaneous
         // deadline so an ended job never emits a fresh progress notice.
         let started=tokio::time::Instant::now();
-        let mut execution=Box::pin(agent::execute(self.database.clone(),cfg.clone(),job.clone(),session.clone()));
+        let mut execution = Box::pin(async {
+            if let Some(result) = steer::execute(&self.steer_runs,&self.database,&cfg,&job,&session).await { result }
+            else { agent::execute(self.database.clone(),cfg.clone(),job.clone(),session.clone()).await }
+        });
         let cancellation=async {
             loop {
                 if self.database.cancellation_requested(&job.id)? {return Ok::<(),anyhow::Error>(());}
@@ -514,6 +565,12 @@ impl Gateway {
         // execution future before freeing the database running slot. External
         // detached processes or already performed actions cannot be undone.
         drop(execution);
+        let steer_end = match &result {
+            Some(Err(_)) => SteerStatus::Disconnected,
+            _ => SteerStatus::Ended,
+        };
+        steer::record_end(&self.database,&job.id,steer_end);
+        self.outbox_ready.notify_one();
         let (success, report) = match result {
             Some(Ok(message)) => (true, message),
             Some(Err(err)) => (false, format!("{err:#}")),
@@ -588,8 +645,10 @@ impl Gateway {
                 &outgoing.id,&live.mail.address,&live.presence_recipient,device::report_enabled(&live))? {continue;}
             if outgoing.kind=="query" && !self.database.task_query_current(&outgoing.id,&live.mail.address,
                 live.enabled && live.is_allowed(&outgoing.recipient),live.task_query_admins.iter().any(|v|v.eq_ignore_ascii_case(&outgoing.recipient)))?{continue;}
-            // Use current validated settings for device and task query reports; legacy sending is unchanged.
-            let mail_config = if matches!(outgoing.kind.as_str(),"device"|"query") {live.mail.clone()} else {cfg.mail.clone()};
+            if outgoing.kind=="steer" && !self.database.steer_receipt_current(&outgoing.id,&live.mail.address,
+                live.enabled && live.is_allowed(&outgoing.recipient))? {continue;}
+            // Use current validated settings for device and task command reports.
+            let mail_config = if matches!(outgoing.kind.as_str(),"device"|"query"|"steer") {live.mail.clone()} else {cfg.mail.clone()};
             let observed_mail = mail_config.clone();
             let sender=mail_config.address.clone();
             let password = pass.clone();
