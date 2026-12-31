@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#ffffff">
   <title>EMA — 用邮件和你的 Agent 协作</title>
   <link rel="icon" type="image/svg+xml" href="./assets/ema.svg">
-  <link rel="stylesheet" href="./style.css?v=3">
-  <script defer src="./site.js"></script>
+  <link rel="stylesheet" href="./style.css?v=4">
+  <script defer src="./site.js?v=4"></script>
 </head>
 <body>
   <a class="skip" href="#main">跳到正文</a>
@@ -28,31 +28,62 @@
       <h1 id="headline">一台主机，一个邮箱。</h1>
       <p class="lead">给你电脑上的 Agent 发邮件，收任务结果。</p>
 
-      <figure class="flow" role="img" aria-label="ChatGPT Dot、普通邮件和其他调度 Agent 都可以发邮件给 EMA。EMA 是主机邮箱和调度入口，向上派发给 Pi、Codex、Claude Code 等本机 Agent，收到结果后通过邮件回给发指令方。">
-        <p class="flow-label">本机执行 Agent</p>
-        <div class="flow-row flow-executors">
-          <strong><img src="./assets/pi.svg" alt="" width="20" height="20">Pi</strong>
-          <strong><img src="./assets/codex.svg" alt="" width="20" height="20">Codex</strong>
-          <strong><img src="./assets/claude.svg" alt="" width="20" height="20">Claude Code</strong>
+      <figure class="flow">
+        <div role="img" aria-label="ChatGPT Dot、普通邮件或其他调度 Agent 发邮件给 EMA，由 Pi、Codex 或 Claude Code 执行。结果沿原路以邮件回复指令方。">
+          <p class="flow-label">本机执行 Agent</p>
+          <div class="flow-row">
+            <strong><img src="./assets/pi.svg" alt="" width="20" height="20">Pi</strong>
+            <strong><img src="./assets/codex.svg" alt="" width="20" height="20">Codex</strong>
+            <strong><img src="./assets/claude.svg" alt="" width="20" height="20">Claude Code</strong>
+          </div>
+          <div class="flow-track">
+            <svg viewBox="0 0 600 144" aria-hidden="true">
+              <defs>
+                <path id="flow-dot" d="M100 130 V111 Q100 99 112 99 H288 Q300 99 300 87 V57 Q300 45 288 45 H112 Q100 45 100 33 V14"/>
+                <path id="flow-mail" d="M300 130 V14"/>
+                <path id="flow-agent" d="M500 130 V111 Q500 99 488 99 H312 Q300 99 300 87 V57 Q300 45 312 45 H488 Q500 45 500 33 V14"/>
+              </defs>
+              <g class="flow-lines">
+                <use href="#flow-dot"/><use href="#flow-mail"/><use href="#flow-agent"/>
+                <path d="M100 0V14 M300 0V14 M500 0V14 M100 130V144 M300 130V144 M500 130V144"/>
+              </g>
+              <g class="flow-ends">
+                <circle cx="100" cy="14" r="3"/><circle cx="300" cy="14" r="3"/><circle cx="500" cy="14" r="3"/>
+                <circle cx="100" cy="130" r="3"/><circle cx="300" cy="130" r="3"/><circle cx="500" cy="130" r="3"/>
+              </g>
+              <g class="flow-envelope" opacity="0" stroke-linecap="round" stroke-linejoin="round">
+                <animateMotion id="mailTrip" begin="indefinite" dur="8.8s" calcMode="spline"
+                  keyPoints="0;0;1;1;0;0" keyTimes="0;.08;.42;.56;.90;1"
+                  keySplines="0 0 1 1;.32 0 .68 1;0 0 1 1;.32 0 .68 1;0 0 1 1">
+                  <mpath href="#flow-dot"/>
+                </animateMotion>
+                <animate attributeName="opacity" begin="mailTrip.begin" dur="8.8s"
+                  values="0;1;1;0;0" keyTimes="0;.06;.92;.99;1"/>
+                <rect x="-18" y="-12" width="36" height="24" rx="4.5" fill="white" stroke="#24588b" stroke-width="2">
+                  <animate attributeName="fill" begin="mailTrip.begin" dur="8.8s"
+                    values="white;#cce8df;#cce8df" keyTimes="0;.5;1" calcMode="discrete"/>
+                  <animate attributeName="stroke" begin="mailTrip.begin" dur="8.8s"
+                    values="#24588b;#226653;#226653" keyTimes="0;.5;1" calcMode="discrete"/>
+                </rect>
+                <path d="m-15-8 12 9a5 5 0 0 0 6 0l12-9M-15 8l8-6m22 6-8-6" fill="none" stroke="#24588b" stroke-width="1.7">
+                  <animate attributeName="stroke" begin="mailTrip.begin" dur="8.8s"
+                    values="#24588b;#226653;#226653" keyTimes="0;.5;1" calcMode="discrete"/>
+                </path>
+              </g>
+            </svg>
+            <span class="flow-brand"><img src="./assets/ema.svg" alt="" width="14" height="14">EMA</span>
+          </div>
+          <div class="flow-row">
+            <strong>ChatGPT Dot</strong>
+            <strong>普通邮件</strong>
+            <strong>其他调度 Agent</strong>
+          </div>
+          <p class="flow-label">指令方</p>
         </div>
-        <div class="flow-junction flow-junction-top"></div>
-        <div class="flow-bridge">
-          <span>派发任务</span><b>↑</b><b>↓</b><span>返回结果</span>
-        </div>
-        <div class="flow-hub">
-          <strong><img src="./assets/ema.svg" alt="" width="30" height="30">EMA</strong>
-          <span>主机邮箱 · 接收与调度</span>
-        </div>
-        <div class="flow-bridge">
-          <span>发出指令</span><b>↑</b><b>↓</b><span>邮件回信</span>
-        </div>
-        <div class="flow-junction flow-junction-bottom"></div>
-        <div class="flow-row flow-sources">
-          <strong>ChatGPT Dot</strong>
-          <strong>普通邮件</strong>
-          <strong>其他调度 Agent</strong>
-        </div>
-        <p class="flow-label">指令方</p>
+        <figcaption class="flow-caption">
+          <span class="flow-send">发送邮件</span><span class="flow-reply">原路回复</span>
+          <button class="flow-toggle" type="button" hidden>暂停动效</button>
+        </figcaption>
       </figure>
 
       <div class="actions">
