@@ -180,7 +180,7 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
                 "active_tasks":active,
                 "version": env!("CARGO_PKG_VERSION"), "running": true,
                 "device_id": gateway.device_id()?, "device_name": cfg.device_name,
-                "mailbox": mailbox, "receiving_enabled": cfg.enabled,
+                "mailbox": mailbox, "receiving_enabled": !cfg.receiving_paused,
                 "last_successful_mail_poll": gateway.last_successful_mail_poll(mailbox),
                 "counts": {"running":p.running,"queued":p.queued,"waiting":p.waiting,"completed":p.completed,"failed":p.failed,"interrupted":p.interrupted},
             })))

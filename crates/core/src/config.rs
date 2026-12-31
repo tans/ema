@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MailSettings {
     pub provider: String,
@@ -84,6 +84,8 @@ pub struct Settings {
     /// Legacy compatibility field; receiving is automatic once mail is configured.
     pub enabled: bool,
     pub onboarding_completed: bool,
+    /// Pauses IMAP polling and leaves already accepted work running.
+    pub receiving_paused: bool,
     /// Empty recipient means device reporting is disabled. Never expands the allowlist.
     pub presence_recipient: String,
     pub device_name: String,
@@ -94,7 +96,7 @@ impl Default for Settings {
             language: "zh-CN".into(), mail: MailSettings::default(), router: RouterSettings::default(),
             allowlist: Vec::new(), task_query_admins: Vec::new(), agent_routes: default_routes(), agent_concurrency: Default::default(), projects: Vec::new(), codex_command: "codex".into(),
             workspace_write: false, poll_seconds: 30, progress_minutes: vec![5, 20, 60],
-            enabled: true, onboarding_completed: false,
+            enabled: true, onboarding_completed: false, receiving_paused: false,
             presence_recipient: String::new(), device_name: String::new(),
         }
     }
@@ -120,11 +122,16 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<()> {
         if !["zh-CN", "en"].contains(&self.language.as_str()) { bail!("unsupported language"); }
-        if !["qq", "custom"].contains(&self.mail.provider.as_str()) { bail!("unsupported mail provider"); }
+        if !["qq", "gmail", "custom"].contains(&self.mail.provider.as_str()) { bail!("unsupported mail provider"); }
         if self.mail.provider == "qq" && (self.mail.imap_host != "imap.qq.com"
             || self.mail.imap_port != 993 || self.mail.smtp_host != "smtp.qq.com"
             || self.mail.smtp_port != 465 || self.mail.username != self.mail.address) {
             bail!("QQ Mail requires the preset TLS hosts and full mailbox as username");
+        }
+        if self.mail.provider == "gmail" && (self.mail.imap_host != "imap.gmail.com"
+            || self.mail.imap_port != 993 || self.mail.smtp_host != "smtp.gmail.com"
+            || self.mail.smtp_port != 465 || self.mail.username != self.mail.address) {
+            bail!("Gmail requires the preset TLS hosts and full mailbox as username");
         }
         if self.poll_seconds < 15 || self.poll_seconds > 3600 {
             bail!("poll_seconds must be between 15 and 3600");
@@ -235,9 +242,23 @@ pub fn secret(name: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("secret '{}' not found", name))
 }
 
+pub(crate) fn stored_mail_secret() -> Result<Option<String>> {
+    let data = match fs::read(secrets_path()?) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let values: std::collections::BTreeMap<String, String> = serde_json::from_slice(&data)?;
+    Ok(values.get("mail").cloned())
+}
+
 pub fn save_secret(name: &str, value: &str) -> Result<()> {
-    if !["mail", "llm", "access"].contains(&name) { bail!("unsupported secret"); }
     if value.trim().is_empty() { bail!("secret cannot be empty"); }
+    write_secret(name, Some(value))
+}
+
+pub(crate) fn write_secret(name: &str, value: Option<&str>) -> Result<()> {
+    if !["mail", "llm", "access"].contains(&name) { bail!("unsupported secret"); }
     let path = secrets_path()?;
     let dir = path.parent().context("credentials directory unavailable")?;
     #[cfg(unix)]
@@ -253,7 +274,8 @@ pub fn save_secret(name: &str, value: &str) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Default::default(),
         Err(err) => return Err(err.into()),
     };
-    values.insert(name.to_owned(), value.to_owned());
+    if let Some(value) = value { values.insert(name.to_owned(), value.to_owned()); }
+    else { values.remove(name); }
     let data = serde_json::to_vec_pretty(&values)?;
     let tmp = dir.join(format!(".secrets-{}.tmp", uuid::Uuid::new_v4()));
     let mut options = fs::OpenOptions::new();

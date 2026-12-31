@@ -67,6 +67,19 @@ pub struct MailRecord {
     pub unread: bool,
 }
 #[derive(Debug, Serialize)]
+pub struct FirstMailProgress {
+    pub inbound: String,
+    pub task: Option<String>,
+    pub started: bool,
+    pub ack: Option<String>,
+    pub ack_attempts: Option<i64>,
+    pub result: Option<String>,
+    pub result_attempts: Option<i64>,
+    pub task_number: Option<i64>,
+    pub session_number: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Stats {
     pub hook_reports: i64,
     pub hook_sent: i64,
@@ -228,6 +241,9 @@ impl Database {
               alias_mid TEXT PRIMARY KEY, ema_mid TEXT NOT NULL, session_id TEXT,
               created_at INTEGER NOT NULL);
         ")?;
+        let has_poll_time = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_cursors') WHERE name='last_successful_poll')",
+            [], |row| row.get::<_, bool>(0))?;
+        if !has_poll_time { tx.execute("ALTER TABLE mail_cursors ADD COLUMN last_successful_poll INTEGER", [])?; }
         let mut outbox_stmt=tx.prepare("PRAGMA table_info(outbox)")?;
         let outbox_cols=outbox_stmt.query_map([], |r|r.get::<_,String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -343,6 +359,9 @@ impl Database {
         // The list indicator and total use this same view. Echoes never participate.
         // Repeated IMAP copies of a Message-ID contribute only one local unread item.
         c.execute_batch("CREATE INDEX IF NOT EXISTS mail_inbox_message_id ON mail_inbox(message_id);
+            CREATE INDEX IF NOT EXISTS mail_inbox_subject ON mail_inbox(mailbox,subject);
+            CREATE INDEX IF NOT EXISTS outbox_first_mail_ack ON outbox(in_reply_to) WHERE kind='new_task_ack';
+            CREATE INDEX IF NOT EXISTS outbox_job_result ON outbox(job_id) WHERE kind='result';
             CREATE VIEW IF NOT EXISTS ema_unread AS
             SELECT 'in:'||i.mailbox||':'||i.uid_validity||':'||i.uid AS id FROM mail_inbox i
             WHERE i.ema_read=0 AND i.kind IN ('new_task','resume_task','invalid')
@@ -570,6 +589,14 @@ impl Database {
         self.lock()?.execute("INSERT INTO mail_cursors(mailbox,last_uid,uid_validity) VALUES(?1,?2,?3) ON CONFLICT(mailbox) DO UPDATE SET last_uid=excluded.last_uid,uid_validity=excluded.uid_validity",params![mailbox,uid,validity])?;
         Ok(())
     }
+    pub fn mark_mail_poll_success(&self, mailbox: &str) -> Result<()> {
+        self.lock()?.execute("UPDATE mail_cursors SET last_successful_poll=strftime('%s','now') WHERE mailbox=?1", [mailbox])?;
+        Ok(())
+    }
+    pub fn last_successful_mail_poll(&self, mailbox: &str) -> Result<Option<i64>> {
+        Ok(self.lock()?.query_row("SELECT last_successful_poll FROM mail_cursors WHERE mailbox=?1", [mailbox],
+            |row| row.get::<_, Option<i64>>(0)).optional()?.flatten())
+    }
     pub fn record_incoming(&self, mailbox: &str, validity: u32, mail: &crate::mail::FetchedMail) -> Result<()> {
         self.lock()?.execute("INSERT OR IGNORE INTO mail_inbox
             (mailbox,uid_validity,uid,message_id,sender,recipient,cc,refs,original_date,subject,body,status,archive_note,kind,created_at)
@@ -597,6 +624,30 @@ impl Database {
         self.1.notify_one();
         Ok(())
     }
+    /// Follow one exact first-mail attempt through its inbound UID, ack and result.
+    pub fn first_mail_progress(&self, mailbox: &str, sender: &str, subject: &str, agent: &str) -> Result<Option<FirstMailProgress>> {
+        Ok(self.lock()?.query_row(
+            "SELECT i.status, j.state, j.started_at IS NOT NULL, a.state, a.attempts,
+                    r.state, r.attempts, j.display_no, sn.display_no
+             FROM mail_inbox i
+             LEFT JOIN outbox a ON a.in_reply_to=i.message_id AND a.kind='new_task_ack'
+                 AND a.sender=i.mailbox COLLATE NOCASE AND a.recipient=i.sender COLLATE NOCASE
+             LEFT JOIN jobs j ON j.ack_outbox_id=a.id AND j.task_mailbox=lower(i.mailbox)
+                 AND j.task_owner=lower(i.sender) AND j.task_subject=i.subject
+                 AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=j.session_id AND s.agent=?4 AND s.root_mid=i.message_id)
+             LEFT JOIN session_numbers sn ON sn.session_id=j.session_id AND sn.mailbox=j.task_mailbox
+             LEFT JOIN outbox r ON r.id=(SELECT o.id FROM outbox o
+                 WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1)
+             WHERE i.mailbox=?1 AND i.sender=?2 COLLATE NOCASE AND i.subject=?3
+             ORDER BY j.id IS NOT NULL DESC, i.rowid LIMIT 1",
+            params![mailbox,sender,subject,agent], |row| Ok(FirstMailProgress {
+                inbound: row.get(0)?, task: row.get(1)?, started: row.get(2)?,
+                ack: row.get(3)?, ack_attempts: row.get(4)?,
+                result: row.get(5)?, result_attempts: row.get(6)?,
+                task_number: row.get(7)?, session_number: row.get(8)?,
+            })).optional()?)
+    }
+
     pub fn unread_count(&self) -> Result<i64> {
         Ok(self.lock()?.query_row("SELECT COUNT(*) FROM ema_unread", [], |r| r.get(0))?)
     }

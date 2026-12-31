@@ -242,3 +242,64 @@ mod tests {
         assert!(o.finish(true, "0", "", true).is_ok());
     }
 }
+
+/// Observe native sign-in state without prompting, executing a task or exposing CLI output.
+pub async fn authentication_status(agent: &str, executable: &std::path::Path) -> &'static str {
+    let args = match agent {
+        "codex" => ["login", "status"],
+        "cc" => ["auth", "status"],
+        _ => return "unknown",
+    };
+    let Ok(mut command) = crate::cli::command_for(executable) else { return "unknown"; };
+    command.args(args).kill_on_drop(true).stdin(Stdio::null());
+    for key in ["EMA_MAIL_PASSWORD", "EMA_ROUTER_API_KEY", "EMA_MAIL_ACCESS_CODE"] {
+        command.env_remove(key);
+    }
+    let seconds = if cfg!(windows) { 30 } else { 5 };
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(seconds), command.output()).await else {
+        return "unknown";
+    };
+    match agent {
+        "cc" => match serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok().and_then(|status| status.get("loggedIn").and_then(|value| value.as_bool())) {
+            Some(true) if output.status.success() => "signed_in",
+            Some(false) if output.status.code() == Some(1) => "signed_out",
+            _ => "unknown",
+        },
+        "codex" => {
+            let matches = |prefix| [&output.stdout, &output.stderr].into_iter().any(|bytes| {
+                String::from_utf8_lossy(bytes).lines().any(|line| line.trim().starts_with(prefix))
+            });
+            if output.status.success() && matches("Logged in using") { "signed_in" }
+            else if output.status.code() == Some(1) && matches("Not logged in") { "signed_out" }
+            else { "unknown" }
+        }
+        _ => "unknown",
+    }
+}
+
+#[cfg(all(unix, test))]
+mod onboarding_auth_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn onboarding_only_reports_sign_in_from_recognized_native_output() {
+        let dir = std::env::temp_dir().join(format!("ema-agent-auth-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("agent-status");
+        let script = |text| {
+            std::fs::write(&fake,text).unwrap();
+            std::fs::set_permissions(&fake,std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        script("#!/bin/sh\n[ \"$*\" = 'login status' ] || exit 2\necho 'Logged in using local credentials' >&2\n");
+        assert_eq!(authentication_status("codex", &fake).await,"signed_in");
+        assert_eq!(authentication_status("pi", &fake).await,"unknown");
+        script("#!/bin/sh\n[ \"$*\" = 'auth status' ] || exit 2\necho '{\"loggedIn\":false}'\nexit 1\n");
+        assert_eq!(authentication_status("cc", &fake).await,"signed_out");
+        script("#!/bin/sh\nexit 0\n");
+        assert_eq!(authentication_status("codex", &fake).await,"unknown");
+        assert_eq!(authentication_status("cc", &fake).await,"unknown");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

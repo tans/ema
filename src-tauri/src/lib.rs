@@ -17,7 +17,7 @@ fn release_app_update(gate: tauri::State<'_, UpdateGate>) -> Result<(), String> 
     Ok(())
 }
 use tauri::{Emitter, Manager, WindowEvent};
-use ema_core::{config::{Settings,save_secret,secret}, mail, Gateway};
+use ema_core::{config::{Settings,secret}, mail, Gateway};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -34,20 +34,12 @@ fn get_settings(state: tauri::State<'_, Arc<Gateway>>) -> Settings {
     state.settings()
 }
 #[tauri::command]
-fn save_settings(state: tauri::State<'_, Arc<Gateway>>, settings: Settings) -> Result<(), String> {
-    state.save(settings).map_err(|e| e.to_string())
-}
-#[tauri::command]
-fn set_secret(name: String, value: String) -> Result<(), String> {
-    save_secret(&name,&value).map_err(|e| e.to_string())
+async fn save_settings(state: tauri::State<'_, Arc<Gateway>>, settings: Settings, password: Option<String>) -> Result<(), String> {
+    state.save_desktop_settings(settings, password).await.map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn has_mail_secret() -> bool {
     secret("mail").is_ok()
-}
-#[tauri::command]
-fn get_secret(name: String) -> Result<String, String> {
-    secret(&name).map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn get_stats(state: tauri::State<'_, Arc<Gateway>>) -> Result<ema_core::db::Stats,String> {
@@ -103,36 +95,89 @@ async fn reply_to_mail(state: tauri::State<'_, Arc<Gateway>>, record_id: String,
     state.inner().clone().reply_to_mail(&record_id,&request_id,&body).await.map_err(|e|format!("{e:#}"))
 }
 #[derive(Serialize)]
-struct DetectedAgent { name: &'static str, installed: bool, supported: bool }
-
-#[tauri::command]
-fn detect_agents(state: tauri::State<'_, Arc<Gateway>>) -> Vec<DetectedAgent> {
-    let settings=state.settings();
-    let mut items=Vec::new();
-    for name in ["codex", "cc", "opencode", "pi", "omp", "zcode", "kimi", "dsh", "hermes", "openclaw", "gemini"] {
-        items.push(DetectedAgent {
-            name,
-            installed: ema_core::cli::resolve(name,&settings).is_some(),
-            supported: ema_core::cli::supports_execution(name),
-        });
-    }
-    items
+struct DetectedAgent {
+    name: String,
+    prefix: String,
+    enabled: bool,
+    installed: bool,
+    supported: bool,
+    available: bool,
+    auth: &'static str,
 }
 
 #[tauri::command]
-async fn check_mail(state: tauri::State<'_, Arc<Gateway>>, settings: Settings, password: Option<String>) -> Result<(), String> {
+async fn detect_agents(state: tauri::State<'_, Arc<Gateway>>) -> Result<Vec<DetectedAgent>, String> {
+    let settings = state.settings();
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, route) in settings.agent_routes.iter().cloned().enumerate() {
+        let executable = ema_core::cli::resolve(&route.agent, &settings);
+        probes.spawn(async move {
+            let supported = ema_core::cli::supports_execution(&route.agent) && route.agent != "alma";
+            let installed = executable.is_some();
+            let (available, auth) = if let Some(path) = executable.filter(|_| supported && route.enabled) {
+                let available = ema_core::agent::availability(&path).await.is_ok();
+                let auth = if available { ema_core::agent::authentication_status(&route.agent, &path).await } else { "unknown" };
+                (available, auth)
+            } else { (false, "unknown") };
+            (index, DetectedAgent { name: route.agent, prefix: route.prefix, enabled: route.enabled, installed, supported, available, auth })
+        });
+    }
+    let mut items = Vec::new();
+    while let Some(item) = probes.join_next().await { items.push(item.map_err(|error| error.to_string())?); }
+    items.sort_by_key(|(index, _)| *index);
+    Ok(items.into_iter().map(|(_, item)| item).collect())
+}
+
+#[derive(Serialize)]
+struct ConnectionChecks {
+    imap: Option<String>,
+    smtp: Option<String>,
+}
+
+#[tauri::command]
+async fn check_mail(state: tauri::State<'_, Arc<Gateway>>, settings: Settings, password: Option<String>) -> Result<ConnectionChecks, String> {
     let _activity = state.begin_activity().map_err(|e| e.to_string())?;
-    // Mailbox validation is independent of sender authorization and legacy pause state.
     settings.validate_mail().map_err(|e| e.to_string())?;
     let pass = match password {
         Some(s) if !s.is_empty() => s,
-        _ => secret("mail").map_err(|e| e.to_string())?,
+        _ if settings.mail == state.settings().mail => secret("mail").map_err(|_| "missing_credentials".to_string())?,
+        _ => return Err("missing_credentials".into()),
     };
-    let mail_config = settings.mail.clone();
-    tauri::async_runtime::spawn_blocking(move || mail::check_connection(&mail_config, &pass))
-        .await.map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    let smtp_config = settings.mail.clone();
+    let smtp_password = pass.clone();
+    let imap = tauri::async_runtime::spawn_blocking(move || mail::check_connection(&settings.mail, &pass));
+    let smtp = tauri::async_runtime::spawn_blocking(move || mail::check_smtp(&smtp_config, &smtp_password));
+    let (imap, smtp) = tokio::join!(imap, smtp);
+    Ok(ConnectionChecks {
+        imap: imap.map_err(|_| "IMAP check interrupted")?.err().map(|e| e.to_string()),
+        smtp: smtp.map_err(|_| "SMTP check interrupted")?.err().map(|e| e.to_string()),
+    })
 }
+
+#[tauri::command]
+fn receiving_status(state: tauri::State<'_, Arc<Gateway>>) -> Result<ema_core::ReceivingStatus, String> {
+    state.receiving_status().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_receiving_paused(state: tauri::State<'_, Arc<Gateway>>, paused: bool) -> Result<(), String> {
+    state.set_receiving_paused(paused).await.map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn prepare_first_mail(state: tauri::State<'_, Arc<Gateway>>, sender: String,
+    agent: String) -> Result<ema_core::first_mail::FirstMail, String> {
+    state.prepare_first_mail(sender, &agent).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn first_mail_progress(state: tauri::State<'_, Arc<Gateway>>, mailbox: String, sender: String,
+    subject: String, agent: String) -> Result<Option<ema_core::db::FirstMailProgress>, String> {
+    let cfg = state.settings();
+    if cfg.mail.address != mailbox || !cfg.is_allowed(&sender) { return Ok(None); }
+    state.database.first_mail_progress(&mailbox, &sender, &subject, &agent).map_err(|error| error.to_string())
+}
+
 /// SMTP test uses saved mailbox settings, not caller-provided destination policy.
 #[tauri::command]
 async fn send_test_mail(state: tauri::State<'_, Arc<Gateway>>, recipient: String) -> Result<(), String> {
@@ -259,7 +304,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
-            get_device_id,get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
+            get_device_id,get_settings,save_settings,has_mail_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,receiving_status,set_receiving_paused,prepare_first_mail,first_mail_progress,
             get_task_list,get_session_tasks,get_task_detail,interrupt_task,
             get_mail_history,get_unread_count,mark_mail_read,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])

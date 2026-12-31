@@ -15,7 +15,11 @@ pub mod router;
 pub mod workspace;
 pub mod alma;
 pub mod device;
+pub mod first_mail;
 mod progress;
+mod receiving_status;
+pub use receiving_status::ReceivingStatus;
+use receiving_status::MailHealth;
 
 use anyhow::Result;
 use config::Settings;
@@ -32,7 +36,7 @@ pub struct Gateway {
     mail_poll_lock: tokio::sync::Mutex<()>,
     activity: Arc<tokio::sync::RwLock<()>>,
     reported: std::sync::Mutex<Option<String>>,
-    last_mail_poll: std::sync::Mutex<Option<(String,i64)>>,
+    health: std::sync::Mutex<MailHealth>,
 }
 impl Gateway {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
@@ -47,7 +51,7 @@ impl Gateway {
             mail_poll_lock: tokio::sync::Mutex::new(()),
             activity: Arc::new(tokio::sync::RwLock::new(())),
             reported: std::sync::Mutex::new(None),
-            last_mail_poll: std::sync::Mutex::new(None),
+            health: Default::default(),
         }))
     }
     /// Every operation that can receive, send or execute mail holds a shared guard.
@@ -67,12 +71,14 @@ impl Gateway {
         new.enabled = true;
         let mut reported=self.reported.lock().expect("device report lock");
         let old=self.settings();
-        new.write(&self.dir)?;
         if old.presence_recipient!=new.presence_recipient || old.device_name!=new.device_name
             || old.mail.address!=new.mail.address {
             self.database.cancel_device_reports()?;
             *reported=None;
         }
+        new.write(&self.dir)?;
+        let mut health = self.health.lock().expect("mail health lock");
+        if old.mail != new.mail { health.reset(); }
         *self.settings.write().expect("settings lock") = new;
         self.mail_settings_changed.notify_one();
         self.outbox_ready.notify_one();
@@ -81,7 +87,7 @@ impl Gateway {
     pub fn device_id(&self)->Result<String>{self.database.device_id()}
     pub fn stats(&self) -> Result<Stats> { self.database.stats() }
     pub fn last_successful_mail_poll(&self, mailbox: &str) -> Option<i64> {
-        self.last_mail_poll.lock().ok().and_then(|v| v.as_ref().filter(|(m,_)| m.eq_ignore_ascii_case(mailbox)).map(|(_,t)| *t))
+        self.database.last_successful_mail_poll(mailbox).ok().flatten()
     }
     pub async fn run(self: Arc<Self>) {
         let a = self.clone();
@@ -115,14 +121,14 @@ impl Gateway {
     async fn mail_loop(self: Arc<Self>) {
         loop {
             let cfg = self.settings();
-            if cfg.mail_configured() && config::secret("mail").is_ok() {
-                match self.poll_once(cfg.clone()).await {
-                    Ok(()) => { if let Err(error)=self.report_ready(&cfg) {
+            if !cfg.receiving_paused && cfg.mail_configured() && config::secret("mail").is_ok() {
+                match self.poll_and_record(false).await {
+                    Ok(polled) => { if let Err(error)=self.report_ready(&polled) {
                         tracing::warn!("device report preparation failed: {error:#}");
                     } },
-                    Err(error) => tracing::warn!("mail poll failed: {error:#}"),
+                    Err(_) => tracing::warn!("mail poll failed"),
                 }
-            } else {
+            } else if !cfg.receiving_paused {
                 *self.reported.lock().expect("device report lock")=None;
             }
             tokio::select! {
@@ -139,6 +145,7 @@ impl Gateway {
         let cfg=self.settings();
         if cfg.mail.address!=polled.mail.address || cfg.mail.username!=polled.mail.username
             || cfg.mail.imap_host!=polled.mail.imap_host || cfg.mail.imap_port!=polled.mail.imap_port{return Ok(());}
+        if cfg.receiving_paused { return Ok(()); }
         if !device::report_enabled(&cfg){*reported=None;return Ok(());}
         let key=serde_json::to_string(&(&cfg.mail.address,&cfg.presence_recipient,&cfg.device_name,&cfg.agent_routes,&cfg.codex_command))?;
         if reported.as_deref()==Some(key.as_str()){return Ok(());}
@@ -152,20 +159,16 @@ impl Gateway {
     }
     /// Manual receipt uses exactly the same pipeline as the scheduled poll.
     pub async fn receive_mail_now(&self) -> Result<()> {
-        let cfg = self.settings();
-        self.poll_once(cfg.clone()).await?;
+        let cfg = self.poll_and_record(true).await?;
         self.report_ready(&cfg)
     }
-    async fn poll_once(&self, config: Settings) -> Result<()> {
-        let _activity = self.begin_activity()?;
-        // Hold across cursor read, fetch, classification and watermark update.
-        let _guard = self.mail_poll_lock.lock().await;
-        config.validate_mail()?;
-        let password = config::secret("mail")?;
+    async fn poll_once(&self, config: Settings, password: &str) -> Result<()> {
         let mail_config = config.mail.clone();
-        let pass = password.clone();
+        let pass = password.to_owned();
         let (last,validity) = self.database.cursor(&mail_config.address)?;
-        let (incoming, fetched_watermark, current_validity) = tokio::task::spawn_blocking(move || mail::receive(&mail_config, &pass, last, validity)).await??;
+        let (incoming, fetched_watermark, current_validity) = tokio::task::spawn_blocking(move || mail::receive(&mail_config, &pass, last, validity))
+            .await?.map_err(|_| anyhow::anyhow!("{}", text(&config.language,
+                "收件失败。请检查 IMAP 设置、授权码和网络。", "Inbox check failed. Verify IMAP settings, app password and network.")))?;
         let mut watermark = if validity == current_validity { last } else { 0 };
         let mut failed=false;
         for fetched in &incoming {
@@ -193,8 +196,7 @@ impl Gateway {
         if !failed { self.database.set_cursor(&config.mail.address, watermark.max(fetched_watermark), current_validity)?; }
         anyhow::ensure!(!failed, "{}", text(&config.language,
             "部分邮件处理失败，将在下次收件时重试。", "Some mail could not be processed and will be retried on the next check."));
-        if let Ok(mut seen) = self.last_mail_poll.lock() { *seen = Some((config.mail.address.clone(), chrono::Utc::now().timestamp())); }
-        Ok(())
+        self.database.mark_mail_poll_success(&config.mail.address)
     }
     async fn on_message(&self, cfg: &Settings, incoming: mail::Incoming) -> Result<&'static str> {
         // Self-identification must run before automated-mail filtering.
@@ -254,7 +256,8 @@ impl Gateway {
         let mut body = mail::redact_access_codes(incoming.body.trim());
         // Optional target line protects new tasks and replies from accidental delivery
         // to another device. Legacy emails without a marker keep their existing behavior.
-        if body.trim_start().starts_with("EMA-Device:") {
+        let targeted = body.trim_start().starts_with("EMA-Device:");
+        if targeted {
             match device::targeted_body(&body,&self.device_id()?) {
                 Ok(clean) => body=clean.to_owned(),
                 Err(()) => return Ok("wrong_device"),
@@ -375,8 +378,13 @@ impl Gateway {
             self.outbox_ready.notify_one();
             return Ok("missing_session");
         }
+        let first_mail = targeted && previous.is_none() && hook.is_none() && explicit.is_none()
+            && first_mail::matches(&incoming.subject,&body);
         let resolution=if let Some(path)=explicit_path {
             workspace::Resolution::Found(path)
+        } else if first_mail && agent != "alma" {
+            let path = workspace::default_workspace(&self.dir,&cfg.mail.address,&incoming.sender)?;
+            workspace::Resolution::Found(path.to_string_lossy().into_owned())
         } else if agent=="alma" {
             workspace::Resolution::Clarify
         } else if let Some(ref session)=previous {
@@ -400,7 +408,7 @@ impl Gateway {
         let original = if let Some(ref session)=previous { self.database.pending_prompt(&session.id)? } else { None };
         let prompt = if let Some(ref initial)=original {
             format!("{initial}\n\nDirectory clarification from sender:\n{prompt}")
-        } else { prompt };
+        } else if first_mail && agent != "alma" { first_mail::PROMPT.to_owned() } else { prompt };
         if let (Some(session),Some(path))=(previous.as_ref(),cwd) {
             self.database.update_cwd(&session.id,path)?;
             self.database.resolve_pending(&session.id)?;
@@ -465,7 +473,8 @@ impl Gateway {
     }
     async fn execute_claimed(&self,cfg:Settings,mut job:db::Job)->Result<()> {
         let session = self.database.session(&job.session_id)?;
-        if session.cwd.as_deref().is_some_and(|cwd|workspace::is_default_workspace(&self.dir,&cfg.mail.address,&session.owner,cwd)) {
+        if job.prompt != first_mail::PROMPT && session.cwd.as_deref()
+            .is_some_and(|cwd|workspace::is_default_workspace(&self.dir,&cfg.mail.address,&session.owner,cwd)) {
             job.prompt.push_str("\n\n");
             job.prompt.push_str(workspace::MEMORY_CONTEXT);
         }
@@ -567,6 +576,7 @@ impl Gateway {
     }
     async fn flush_outbox(&self, cfg: Settings) -> Result<()> {
         let _activity = self.begin_activity()?;
+        if cfg.mail != self.settings().mail { return Ok(()); }
         let pending = self.database.pending_outbox(true)?;
         if pending.is_empty() { return Ok(()); }
         let pass = config::secret("mail")?;
@@ -580,12 +590,14 @@ impl Gateway {
                 live.enabled && live.is_allowed(&outgoing.recipient),live.task_query_admins.iter().any(|v|v.eq_ignore_ascii_case(&outgoing.recipient)))?{continue;}
             // Use current validated settings for device and task query reports; legacy sending is unchanged.
             let mail_config = if matches!(outgoing.kind.as_str(),"device"|"query") {live.mail.clone()} else {cfg.mail.clone()};
+            let observed_mail = mail_config.clone();
             let sender=mail_config.address.clone();
             let password = pass.clone();
             let id = outgoing.id.clone();
             let attempts = outgoing.attempts;
             let result = tokio::task::spawn_blocking(move ||
                 mail::send(&mail_config, &password, &outgoing)).await?;
+            self.smtp_delivery_observed(&observed_mail, result.is_ok());
             let error=result.as_ref().err().map(|err|mail::redact_smtp_error(&format!("{err:#}"),&pass));
             self.database.outbox_result(&id,error.as_deref(),attempts,true,&sender)?;
             if let Some(err) = error { tracing::warn!("smtp send failed: {err}"); }
@@ -619,6 +631,102 @@ mod mail_regression_tests {
         mail::Incoming { uid: 1, message_id: "<user-task@example.com>".into(),
             sender: "owner@example.com".into(), subject: "codex Check mail".into(),
             body: body.into(), references: vec![], automated: false, ema_kind: None, ema_message_id: None }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn onboarding_tracks_only_the_matching_first_mail_and_preserves_session_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let (gateway, dir) = gateway();
+        let fake = dir.join("fake-codex");
+        std::fs::write(&fake, r#"#!/bin/sh
+if [ "$1" = "--version" ]; then exit 0; fi
+[ "$(cat)" = "Reply with just EMA is working. Do not use tools or read, create, or modify files." ] || exit 3
+printf '%s\n' '{"type":"thread.started","thread_id":"native-first-mail"}' '{"type":"item.completed","item":{"type":"agent_message","text":"EMA is working"}}' '{"type":"turn.completed"}'
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg = gateway.settings();
+        cfg.codex_command = fake.to_string_lossy().into_owned();
+        cfg.allowlist.push("trusted@example.com".into());
+        let project = dir.join("ema");
+        std::fs::create_dir(&project).unwrap();
+        cfg.projects.push(config::Project { alias: "ema".into(), path: project });
+        let mailbox = &cfg.mail.address;
+        let sender = "trusted@example.com";
+        let subject = "codex EMA first reply 1e66afd128be41119306d1a1872d01ec";
+        let lookup = || gateway.database.first_mail_progress(mailbox, sender, subject, "codex").unwrap();
+        assert!(lookup().is_none());
+        let mut message = incoming(&format!("EMA-Device: {}\n\nReply with just EMA is working. Do not use tools or read, create, or modify files.", gateway.device_id().unwrap()));
+        message.sender = sender.into();
+        message.subject = subject.into();
+        let fixture = |uid: u32, sender: &str, id: &str| mail::FetchedMail {
+            uid, message_id: id.into(), sender: sender.into(), recipient: mailbox.clone(), cc: String::new(),
+            references: String::new(), original_date: String::new(), subject: subject.into(),
+            body: message.body.clone(), archive_note: String::new(), message: None, problem: "",
+        };
+        gateway.database.record_incoming(mailbox, 1, &fixture(1,"intruder@example.com","<intruder@test>")).unwrap();
+        assert!(lookup().is_none());
+        gateway.database.record_incoming(mailbox, 1, &fixture(2,sender,&message.message_id)).unwrap();
+        assert_eq!(lookup().unwrap().inbound, "processing");
+        let inbound = gateway.on_message(&cfg,message.clone()).await.unwrap();
+        assert_eq!(inbound,"queued");
+        let session = gateway.database.find_by_references(&[message.message_id.clone()]).unwrap().unwrap();
+        assert!(workspace::is_default_workspace(&dir,mailbox,sender,session.cwd.as_deref().unwrap()));
+        gateway.database.incoming_result(mailbox, 1, 2, inbound, "").unwrap();
+        let queued = lookup().unwrap();
+        assert_eq!((queued.inbound.as_str(),queued.task.as_deref(),queued.ack.as_deref()), ("queued",Some("queued"),Some("queued")));
+        assert_eq!((queued.session_number,queued.task_number),(Some(1),Some(1)));
+        assert_eq!(gateway.on_message(&cfg,message).await.unwrap(),"duplicate");
+        let ack = gateway.database.pending_outbox(true).unwrap().pop().unwrap();
+        // Simulated delivery. Run the real queue and execution adapter with a local fake CLI.
+        gateway.database.outbox_result(&ack.id,None,0,true,mailbox).unwrap();
+        gateway.work_once(cfg.clone()).await.unwrap();
+        let result = gateway.database.pending_outbox(true).unwrap().pop().unwrap();
+        assert!(result.body.contains("EMA is working"));
+        let completed = lookup().unwrap();
+        assert!(completed.started);
+        assert_eq!(completed.task.as_deref(),Some("completed"));
+        assert_eq!(completed.ack.as_deref(),Some("sent"));
+        assert_eq!(completed.result.as_deref(),Some("queued"));
+        gateway.database.outbox_result(&result.id,Some("synthetic SMTP error"),0,true,mailbox).unwrap();
+        assert_eq!(lookup().unwrap().result_attempts,Some(1));
+        gateway.database.outbox_result(&result.id,None,1,true,mailbox).unwrap();
+        assert_eq!(lookup().unwrap().result.as_deref(),Some("sent"));
+        assert!(gateway.database.first_mail_progress("other@example.com",sender,subject,"codex").unwrap().is_none());
+
+        let mut reply = incoming("Reply with a second confirmation.");
+        reply.sender = sender.into();
+        reply.subject = format!("Re: {subject}");
+        reply.message_id = "<onboarding-continuation@test>".into();
+        reply.references = vec![result.message_id];
+        assert_eq!(gateway.on_message(&cfg,reply).await.unwrap(),"queued");
+        let resumed = gateway.database.task_list(mailbox,"T2","all",0).unwrap().rows.pop().unwrap();
+        assert_eq!(resumed.session_number,Some(1));
+        assert_eq!(resumed.number,Some(2));
+        assert_eq!(lookup().unwrap().task_number,Some(1));
+        drop(gateway);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn onboarding_pause_blocks_manual_poll_and_persists_with_last_success() {
+        let (gateway, dir) = gateway();
+        let mailbox = gateway.settings().mail.address;
+        gateway.database.set_cursor(&mailbox,42,1).unwrap();
+        gateway.database.mark_mail_poll_success(&mailbox).unwrap();
+        assert!(gateway.receiving_status().unwrap().last_successful_poll.is_some());
+        gateway.set_receiving_paused(true).await.unwrap();
+        assert!(gateway.receive_mail_now().await.unwrap_err().to_string().contains("暂停"));
+        assert_eq!(gateway.database.cursor(&mailbox).unwrap(),(42,1));
+        drop(gateway);
+        let reopened = Gateway::open(dir.clone()).unwrap();
+        let status = reopened.receiving_status().unwrap();
+        assert!(status.paused && status.last_successful_poll.is_some());
+        assert_eq!(status.imap,None);
+        reopened.set_receiving_paused(false).await.unwrap();
+        assert!(!reopened.receiving_status().unwrap().paused);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -1049,7 +1157,7 @@ mod mail_regression_tests {
         assert!(gateway.begin_activity().is_err());
         assert!(gateway.prepare_update().is_err());
         let cfg = gateway.settings();
-        assert!(gateway.poll_once(cfg.clone()).await.is_err());
+        assert!(gateway.receive_mail_now().await.is_err());
         assert!(gateway.work_once(cfg.clone()).await.is_err());
         assert!(gateway.flush_outbox(cfg).await.is_err());
         assert_eq!(gateway.reply_to_mail("missing", "invalid", "test").await.unwrap_err().to_string(),

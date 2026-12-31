@@ -36,11 +36,12 @@ test('unconfigured settings save without a connection attempt or a sender prereq
   assert.equal(calls[0].args.settings.enabled, true);
 });
 
-test('connecting a mailbox saves credentials before enabling automatic receiving', async () => {
+test('connecting a mailbox passes checked credentials with settings before starting automatic receiving', async () => {
   const calls = await saveSettings({ address: 'owner@example.com', password: 'fake-password' });
-  assert.deepEqual(calls.map(call => call.command), ['check_mail', 'set_secret', 'save_settings', 'has_mail_secret']);
-  assert.equal(calls[2].args.settings.enabled, true);
-  assert.equal(calls[2].args.settings.allowlist.length, 0);
+  assert.deepEqual(calls.map(call => call.command), ['check_mail', 'save_settings', 'has_mail_secret']);
+  assert.equal(calls[1].args.settings.enabled, true);
+  assert.equal(calls[1].args.password, 'fake-password');
+  assert.equal(calls[1].args.settings.allowlist.length, 0);
 });
 
 test('failed mailbox validation does not save credentials or activate changed settings', async () => {

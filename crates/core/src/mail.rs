@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use lettre::{message::{header::{ContentType, HeaderName, HeaderValue}, Mailbox}, transport::smtp::authentication::Credentials, Message, SmtpTransport, Transport};
+use std::{net::{TcpStream, ToSocketAddrs}, time::Duration};
 use mailparse::{MailAddr, MailHeaderMap, ParsedMail};
 use crate::{config::MailSettings, db::Outbound};
 
@@ -124,17 +125,56 @@ fn parse(uid: u32, raw: &[u8]) -> Result<Incoming> {
             .unwrap_or_else(||"Task".into()),body:plaintext(&parsed)?.chars().take(20_000).collect(),
             references:refs,automated:auto,ema_kind,ema_message_id})
 }
-fn login(c:&MailSettings,pass:&str)->Result<imap::Session<native_tls::TlsStream<std::net::TcpStream>>> {
-    let tls=native_tls::TlsConnector::builder().build()?;
-    let client=imap::connect((&*c.imap_host,c.imap_port),&c.imap_host,&tls)?;
-    client.login(&c.username,pass).map_err(|e|anyhow::anyhow!("{}",e.0))
+fn connect_imap(c: &MailSettings) -> Result<imap::Client<native_tls::TlsStream<TcpStream>>> {
+    let timeout = Duration::from_secs(10);
+    let addresses = (c.imap_host.as_str(), c.imap_port).to_socket_addrs()?;
+    let stream = addresses.take(4).find_map(|address| TcpStream::connect_timeout(&address, timeout).ok())
+        .context("IMAP TCP connection failed")?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let stream = native_tls::TlsConnector::builder().build()?.connect(&c.imap_host, stream)?;
+    let mut client = imap::Client::new(stream);
+    client.read_greeting()?;
+    Ok(client)
 }
-/// Validate the IMAP login without fetching or marking any message read.
+
+fn login(c: &MailSettings, pass: &str) -> Result<imap::Session<native_tls::TlsStream<TcpStream>>> {
+    let client = connect_imap(c)?;
+    client.login(&c.username, pass).map_err(|e| anyhow::anyhow!("{}", e.0))
+}
+
+/// Check inbox access without fetching messages or advancing the UID cursor.
 pub fn check_connection(c: &MailSettings, pass: &str) -> Result<()> {
-    let mut session = login(c, pass)?;
-    session.noop()?;
-    session.logout()?;
+    let client = connect_imap(c).map_err(|_| anyhow::anyhow!("connect"))?;
+    let mut session = client.login(&c.username, pass).map_err(|(error, _)| match error {
+        imap::Error::No(_) | imap::Error::Bad(_) => anyhow::anyhow!("credentials"),
+        _ => anyhow::anyhow!("connect"),
+    })?;
+    session.examine("INBOX").map_err(|_| anyhow::anyhow!("inbox"))?;
+    let _ = session.logout();
     Ok(())
+}
+
+pub fn check_smtp(c: &MailSettings, pass: &str) -> Result<()> {
+    let transport = smtp_transport(c, pass).map_err(|_| anyhow::anyhow!("connect"))?;
+    match transport.test_connection() {
+        Ok(true) => Ok(()),
+        Ok(false) => bail!("connect"),
+        Err(error) if error.status().is_some_and(|status| matches!(u16::from(status), 530 | 534 | 535 | 538)) => {
+            bail!("credentials")
+        }
+        Err(_) => bail!("connect"),
+    }
+}
+
+fn smtp_transport(c: &MailSettings, pass: &str) -> Result<SmtpTransport> {
+    let builder = if c.smtp_port == 587 {
+        SmtpTransport::starttls_relay(&c.smtp_host)?
+    } else {
+        SmtpTransport::relay(&c.smtp_host)?
+    };
+    Ok(builder.port(c.smtp_port).timeout(Some(Duration::from_secs(15)))
+        .credentials(Credentials::new(c.username.clone(),pass.into())).build())
 }
 pub fn receive(c:&MailSettings,pass:&str,last_uid:u32,known_validity:u32)->Result<(Vec<FetchedMail>,u32,u32)> {
     let mut session=login(c,pass)?;
@@ -192,14 +232,7 @@ pub fn send(c:&MailSettings,pass:&str,o:&Outbound)->Result<()> {
     if !o.message_id.is_empty() {
         msg.headers_mut().insert_raw(HeaderValue::new(HeaderName::new_from_ascii_str("X-EMA-Message-Id"), o.message_id.clone()));
     }
-    let builder = if c.smtp_port == 587 {
-        SmtpTransport::starttls_relay(&c.smtp_host)?
-    } else {
-        SmtpTransport::relay(&c.smtp_host)?
-    };
-    let transport=builder.port(c.smtp_port)
-        .credentials(Credentials::new(c.username.clone(),pass.into())).build();
-    transport.send(&msg)?;
+    smtp_transport(c,pass)?.send(&msg)?;
     Ok(())
 }
 pub fn redact_smtp_error(error: &str, password: &str) -> String {

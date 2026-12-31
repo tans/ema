@@ -134,3 +134,30 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 }
 .app .btn-primary:hover:not(:disabled), .app .btn.btn-primary:hover:not(:disabled) { background: #0552cc; color: #fff; }
 .app .btn-primary:disabled, .app .btn.btn-primary:disabled { background: #b9d2f5; color: #fff; }
+
+.guide-page { padding-bottom: 32px; }
+.guide-heading, .guide-actions, .guide-copy { display: flex; align-items: center; gap: 8px; }
+.guide-heading { justify-content: space-between; align-items: flex-start; }
+.guide-heading p { color: var(--ema-muted); margin: 0 0 5px; }
+.guide-actions { flex-wrap: wrap; margin-top: 12px; }
+.guide-intro { margin: 0 0 14px; }
+.guide-page .guide-back { color: var(--ema-muted); margin-top: 16px; }
+.guide-page .settings-fields > .field:last-of-type { margin-top: 12px; }
+.guide-agents { margin: 12px 0 0; padding: 0; }
+.guide-agent { display: grid; grid-template-columns: auto 1fr auto; gap: 9px; align-items: center; padding: 7px 4px; border-bottom: 1px solid #edf0f2; }
+.guide-agent code { margin-left: 4px; }
+.guide-agent > :last-child { color: var(--ema-muted); text-align: right; }
+.guide-copy .field { flex: 1; margin-bottom: 6px; }
+.guide-copy .btn { align-self: end; margin-bottom: 8px; }
+.connection-results, .agent-summary { margin: 6px 0; padding-left: 16px; line-height: 1.6; }
+.guide-progress { display: grid; gap: 6px; margin-top: 14px; }
+.guide-progress > div, .status-panel dl { display: grid; grid-template-columns: minmax(70px, auto) 1fr; gap: 6px 10px; margin: 0; }
+.guide-progress dd, .status-panel dd { margin: 0; color: var(--ema-muted); }
+.daily-status { position: relative; }
+.daily-status .status-trigger { display: flex; white-space: nowrap; }
+.daily-status .status-trigger::before { display: inline-block !important; content: ""; width: 5px; height: 5px; border-radius: 50%; background: #888f97; }
+.daily-status .status-trigger[data-state="ready"]::before { background: #28764a; }
+.daily-status .status-trigger[data-state="running"]::before { background: var(--ema-blue); }
+.daily-status .status-trigger[data-state="error"]::before { background: #a55b22; }
+.status-panel { position: absolute; z-index: 45; right: 0; top: calc(100% + 4px); width: min(285px, 75vw); max-height: 75vh; overflow: auto; padding: 12px;
+  background: #fff; border: 1px solid #e3e6ea; border-radius: 8px; box-shadow: 0 10px 28px #151b2520; }
