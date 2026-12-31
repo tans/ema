@@ -42,3 +42,8 @@
 .task-page .history-list > .task-row:hover{background:#eef2f6}
 .task-page .history-list > .task-row.selected{background:#eaf1ff;box-shadow:inset 3px 0 0 #3774d1}
 .task-page .history-list > .task-row:focus-visible{outline:2px solid var(--ema-blue);outline-offset:-2px}
+
+.task-session .session-heading { width: 100%; }
+.session-chevron { color: var(--color-base-content); opacity: .7; }
+.session-tasks { padding-inline-start: .85rem; }
+.session-tasks > .task-row { width: 100%; }

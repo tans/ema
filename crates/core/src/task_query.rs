@@ -2,10 +2,17 @@
 use crate::email_format::{self as fmt,text};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
-pub enum Query { Active, One(i64), History(Option<i64>), Invalid }
+pub enum Query { Active, One(i64), Session(i64), History(Option<i64>), Invalid }
 
-fn number(s:&str)->Option<i64>{
-    let raw=s.strip_prefix('#').unwrap_or(s);
+pub fn task_number(s: &str) -> Option<i64> {
+    positive_number(s.strip_prefix(['#','T','t']).unwrap_or(s))
+}
+
+pub fn session_number(s: &str) -> Option<i64> {
+    positive_number(s.strip_prefix(['S','s'])?)
+}
+
+fn positive_number(raw: &str) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b|b.is_ascii_digit()){return None;}
     raw.parse::<i64>().ok().filter(|v|*v>0)
 }
@@ -14,7 +21,7 @@ pub fn parse_interrupt(subject:&str)->Option<Option<i64>>{
     let parts=subject.split_whitespace().collect::<Vec<_>>();
     if parts.len()<2 || !parts[0].eq_ignore_ascii_case("ema") ||
         !(parts[1].eq_ignore_ascii_case("cancel")||parts[1].eq_ignore_ascii_case("interrupt")){return None;}
-    Some(if parts.len()==3{number(parts[2])}else{None})
+    Some(if parts.len()==3{task_number(parts[2])}else{None})
 }
 pub fn parse(subject:&str)->Option<Query>{
     let normalized=subject.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>();
@@ -22,17 +29,18 @@ pub fn parse(subject:&str)->Option<Query>{
     match parts.as_slice(){
         ["ema","tasks"]|["ema","status"]=>Some(Query::Active),
         ["ema","tasks","history"]=>Some(Query::History(None)),
-        ["ema","tasks","history","before",n]=>Some(number(n).map(|n|Query::History(Some(n))).unwrap_or(Query::Invalid)),
-        ["ema","task",n]=>Some(number(n).map(Query::One).unwrap_or(Query::Invalid)),
-        ["ema","status",n] if number(n).is_some()=>number(n).map(Query::One),
+        ["ema","tasks","history","before",n]=>Some(task_number(n).map(|n|Query::History(Some(n))).unwrap_or(Query::Invalid)),
+        ["ema","task",n]=>Some(task_number(n).map(Query::One).unwrap_or(Query::Invalid)),
+        ["ema","session",n]|["ema","status",n] if session_number(n).is_some()=>session_number(n).map(Query::Session),
+        ["ema","status",n] if task_number(n).is_some()=>task_number(n).map(Query::One),
         // UUID device-status syntax is handled by the existing device route.
         ["ema","status",n] if uuid::Uuid::parse_str(n).is_ok()=>None,
-        ["ema","task",..]|["ema","tasks",..]|["ema","status",..]=>Some(Query::Invalid),
+        ["ema","task",..]|["ema","tasks",..]|["ema","session",..]|["ema","status",..]=>Some(Query::Invalid),
         _=>None,
     }
 }
 pub struct Row {
-    pub number:i64,pub agent:String,pub subject:String,pub state:String,
+    pub number:i64,pub session_number:Option<i64>,pub agent:String,pub subject:String,pub state:String,
     pub created:Option<i64>,pub started:Option<i64>,pub finished:Option<i64>,
     pub result_delivery:Option<String>,
     pub sender_date:Option<i64>,pub received:Option<i64>,pub ack_sent:Option<i64>,
@@ -82,7 +90,7 @@ fn render_timing(language:&str,row:&Row)->String {
 }
 pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,i64),now:i64)->String{
     if query==Query::Invalid{
-        return text(language,"查询格式：EMA Tasks / EMA Task 12 / EMA Tasks History [before 12]","Commands: EMA Tasks / EMA Task 12 / EMA Tasks History [before 12]").into();
+        return text(language,"查询格式：EMA Tasks / EMA Task T12 / EMA Session S2 / EMA Tasks History [before T12]","Commands: EMA Tasks / EMA Task T12 / EMA Session S2 / EMA Tasks History [before T12]").into();
     }
     let (running,queued,waiting,completed,failed,interrupted)=counts;
     let mut body=format!("{} · {}\n{} {running} · {} {queued} · {} {waiting} · {} {completed} · {} {failed} · {} {interrupted}",
@@ -94,7 +102,11 @@ pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,
     }
     for row in rows.iter().take(20){
         let elapsed=row.started.map(|s|row.finished.unwrap_or(now).saturating_sub(s).max(0)).map(|v|format!(" · {v}s")).unwrap_or_default();
-        body.push_str(&format!("\n\n#{} · {} · {}{elapsed}\n{}",row.number,fmt::single_line(&row.agent.to_ascii_uppercase(),40),status(language,&row.state),fmt::single_line(&row.subject,120)));
+        let label = match row.session_number {
+            Some(s) => format!("S{s} · T{}", row.number),
+            None => format!("T{}", row.number),
+        };
+        body.push_str(&format!("\n\n{label} · {} · {}{elapsed}\n{}",fmt::single_line(&row.agent.to_ascii_uppercase(),40),status(language,&row.state),fmt::single_line(&row.subject,120)));
         if matches!(query,Query::One(_)){
             body.push_str(&render_timing(language,row));
             if let Some(delivery)=&row.result_delivery{
@@ -106,7 +118,7 @@ pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,
         }
     }
     if rows.len()>20 && matches!(query,Query::History(_)){
-        body.push_str(&format!("\n\nEMA Tasks History before {}",rows[19].number));
+        body.push_str(&format!("\n\nEMA Tasks History before T{}",rows[19].number));
     }else if rows.len()>20{
         body.push_str(text(language,"\n\n只显示前 20 条；使用 EMA Tasks History 查看历史。","\n\nShowing 20 tasks; use EMA Tasks History for history."));
     }
@@ -116,7 +128,7 @@ pub fn render(language:&str,query:Query,rows:&[Row],counts:(i64,i64,i64,i64,i64,
 mod tests{
     use super::*;
     #[test] fn timing_distinguishes_unknown_and_real_intervals(){
-        let row=Row{number:15,agent:"codex".into(),subject:"Test".into(),state:"completed".into(),
+        let row=Row{number:15,session_number:Some(2),agent:"codex".into(),subject:"Test".into(),state:"completed".into(),
             sender_date:Some(1000),received:Some(1010),created:Some(1012),ack_sent:Some(1015),
             started:Some(1018),finished:Some(1058),result_queued:Some(1059),result_sent:Some(1064),
             result_delivery:Some("sent".into())};

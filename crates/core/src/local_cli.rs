@@ -158,13 +158,26 @@ fn request_endpoint(endpoint: &Endpoint, command: Command) -> Result<Response> {
 fn valid_state(s: &str) -> bool {
     matches!(s, "active" | "all" | "history" | "running" | "queued" | "awaiting_directory" | "completed" | "failed" | "interrupted" | "resolved")
 }
+fn task_row(task: &crate::db::TaskSummary) -> Value {
+    json!({
+        "task_id":task.id,"display_no":task.number,"session_no":task.session_number,
+        "task_label":task.number.map(|n|format!("T{n}")),
+        "session_label":task.session_number.map(|n|format!("S{n}")),
+        "legacy":task.mailbox.is_empty(),"agent":task.agent,"subject":task.subject,"state":task.state,
+        "created_at":task.created_at,"started_at":task.started_at,"completed_at":task.completed_at,
+        "result_delivery":task.result_delivery
+    })
+}
+
 fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
     let cfg = gateway.settings();
     let mailbox = &cfg.mail.address;
     match command {
         Command::Status => {
             let p = gateway.database.task_list(mailbox, "", "active", 0)?;
+            let active: Vec<_> = p.rows.iter().filter(|r| !r.mailbox.is_empty()).take(50).map(task_row).collect();
             Ok(Response::success(json!({
+                "active_tasks":active,
                 "version": env!("CARGO_PKG_VERSION"), "running": true,
                 "device_id": gateway.device_id()?, "device_name": cfg.device_name,
                 "mailbox": mailbox, "receiving_enabled": cfg.enabled,
@@ -187,10 +200,7 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
             }
             let page = gateway.database.task_list(mailbox, &search, &state, offset)?;
             let has_more = page.rows.len() > 50;
-            let rows: Vec<Value> = page.rows.into_iter().take(50).map(|r| json!({
-                "task_id":r.id,"display_no":r.number,"agent":r.agent,"subject":r.subject,"state":r.state,
-                "created_at":r.created_at,"started_at":r.started_at,"completed_at":r.completed_at,"result_delivery":r.result_delivery
-            })).collect();
+            let rows: Vec<Value> = page.rows.iter().take(50).map(task_row).collect();
             Ok(Response::success(json!({"rows":rows,"next_offset":if has_more {offset.checked_add(50)} else {None},
                 "counts":{"running":page.running,"queued":page.queued,"waiting":page.waiting,"completed":page.completed,"failed":page.failed,"interrupted":page.interrupted}})))
         }
@@ -201,7 +211,7 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
             };
             let status=gateway.interrupt_task(&id)?;
             match status{
-                "requested"|"interrupted"|"terminal"=>Ok(Response::success(json!({"display_no":number,"interrupt_status":status}))),
+                "requested"|"interrupted"|"terminal"=>Ok(Response::success(json!({"display_no":number,"task_label":format!("T{number}"),"interrupt_status":status}))),
                 "unsupported"=>Ok(Response::failure("UNSUPPORTED","Stop this remote session in the Agent itself")),
                 _=>Ok(Response::failure("TASK_NOT_FOUND","Task not found in the current mailbox")),
             }
@@ -220,10 +230,12 @@ fn dispatch(gateway: &Gateway, command: Command) -> Result<Response> {
             let recent: Vec<Value> = detail.mail.iter().rev().take(20).map(|m|json!({
                 "kind":m.kind,"state":m.state,"created_at":m.created_at,"sent_at":m.sent_at,"attempts":m.attempts
             })).collect();
-            Ok(Response::success(json!({"task_id":task.id,"display_no":task.number,"agent":task.agent,
-                "subject":task.subject,"state":task.state,"elapsed_seconds":elapsed,
-                "created_at":task.created_at,"started_at":task.started_at,"completed_at":task.completed_at,
-                "cwd":task.cwd,"result":detail.result,"result_delivery":task.result_delivery,"recent_events":recent})))
+            let mut data = task_row(&task);
+            data["elapsed_seconds"] = json!(elapsed);
+            data["cwd"] = json!(task.cwd);
+            data["result"] = json!(detail.result);
+            data["recent_events"] = json!(recent);
+            Ok(Response::success(data))
         }
     }
 }
@@ -271,7 +283,13 @@ mod tests {
     async fn read_only_cli_real_round_trip() {
         let dir=std::env::temp_dir().join(format!("ema-cli-test-{}",uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
+        let mailbox = "cli@example.com";
+        let mut cfg = crate::config::Settings::default();
+        cfg.mail.address = mailbox.into();
+        cfg.write(&dir).unwrap();
         let gateway=Gateway::open(dir.clone()).unwrap();
+        gateway.database.store_inbound("<cli-task@test>", mailbox, None, "codex", "_agent_memory",
+            "codex CLI", "Task", None, true, mailbox, "Task", None, "en").unwrap();
         let server=tokio::spawn(serve(gateway,dir.clone()));
         for _ in 0..100 {
             if dir.join("cli-private").join(FILE).exists(){break}
@@ -281,12 +299,18 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             let status=request(&path,Command::Status).unwrap();
             assert!(status.ok);
-            assert!(status.data.unwrap()["last_successful_mail_poll"].is_null());
-            let p=request(&path,Command::List{state:"active".into(),search:"".into(),offset:0}).unwrap();
+            let status = status.data.unwrap();
+            assert!(status["last_successful_mail_poll"].is_null());
+            assert_eq!(status["active_tasks"][0]["session_label"], "S1");
+            assert_eq!(status["active_tasks"][0]["task_label"], "T1");
+            let p=request(&path,Command::List{state:"active".into(),search:"S1".into(),offset:0}).unwrap();
             assert!(p.ok);
-            assert_eq!(p.data.unwrap()["rows"].as_array().unwrap().len(),0);
-            let missing=request(&path,Command::Show{number:1}).unwrap();
-            assert_eq!(request(&path,Command::Cancel{number:1}).unwrap().error.unwrap().code,"TASK_NOT_FOUND");
+            assert_eq!(p.data.unwrap()["rows"][0]["display_no"], 1);
+            let shown=request(&path,Command::Show{number:1}).unwrap().data.unwrap();
+            assert_eq!(shown["session_label"],"S1");
+            assert_eq!(shown["task_label"],"T1");
+            let missing=request(&path,Command::Show{number:2}).unwrap();
+            assert_eq!(request(&path,Command::Cancel{number:2}).unwrap().error.unwrap().code,"TASK_NOT_FOUND");
             assert_eq!(missing.error.unwrap().code,"TASK_NOT_FOUND");
             let mut endpoint=read_endpoint(&path).unwrap();
             endpoint.token=uuid::Uuid::new_v4().to_string();

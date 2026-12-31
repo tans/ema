@@ -85,6 +85,8 @@ pub struct TaskSummary {
     pub subject:String, pub state:String, pub cwd:Option<String>,
     pub created_at:Option<i64>, pub started_at:Option<i64>, pub completed_at:Option<i64>,
     pub result_delivery:Option<String>,
+    pub session_id: String,
+    pub session_number: Option<i64>,
 }
 #[derive(Debug, Serialize)]
 pub struct TaskPage {
@@ -103,14 +105,42 @@ pub struct TaskDetail {
     pub related:Vec<TaskSummary>,
 }
 // Keep UUIDs internal; queries are constrained to the current local mailbox.
+#[derive(Debug, Serialize)]
+pub struct TaskGroup {
+    pub latest: TaskSummary,
+    pub subject: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskGroupPage {
+    pub groups: Vec<TaskGroup>,
+    pub has_more: bool,
+    pub counts: TaskCounts,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TaskCounts {
+    pub running: i64, pub queued: i64, pub waiting: i64,
+    pub completed: i64, pub failed: i64, pub interrupted: i64,
+}
+
 const TASK_COLUMNS:&str="j.id,j.display_no,j.task_mailbox,s.agent,
     CASE WHEN j.task_subject<>'' THEN j.task_subject ELSE s.subject END,
     j.state,s.cwd,j.created_at,j.started_at,j.completed_at,
-    (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1)";
+    (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1),j.session_id,sn.display_no";
+const TASK_SOURCE: &str = "jobs j JOIN sessions s ON s.id=j.session_id
+    LEFT JOIN session_numbers sn ON sn.session_id=j.session_id AND sn.mailbox=j.task_mailbox";
+const TASK_MATCH: &str = "(?2='' OR (?3 IS NULL AND ?5 IS NULL AND instr(lower(j.task_subject||' '||s.subject||' '||s.agent),lower(?2))>0)
+        OR j.display_no=?3 OR sn.display_no=?5)
+    AND (?4='all' OR (?4='active' AND j.state IN ('running','queued','awaiting_directory'))
+         OR (?4='history' AND j.state NOT IN ('running','queued','awaiting_directory'))
+         OR (?4='failed' AND j.state IN ('failed','interrupted')) OR j.state=?4)";
+const TASK_PRIORITY: &str = "CASE j.state WHEN 'running' THEN 0 WHEN 'awaiting_directory' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END";
+
 fn map_task(r:&rusqlite::Row<'_>)->rusqlite::Result<TaskSummary>{
     Ok(TaskSummary{id:r.get(0)?,number:r.get(1)?,mailbox:r.get(2)?,agent:r.get(3)?,
         subject:r.get(4)?,state:r.get(5)?,cwd:r.get(6)?,created_at:r.get(7)?,
-        started_at:r.get(8)?,completed_at:r.get(9)?,result_delivery:r.get(10)?})
+        started_at:r.get(8)?,completed_at:r.get(9)?,result_delivery:r.get(10)?,session_id:r.get(11)?,session_number:r.get(12)?})
 }
 pub fn interrupt_reason(language:&str)->&'static str{
     text(language,"用户已发出中断指令。已执行的操作不会自动撤销；独立启动的进程可能仍在运行。",
@@ -127,9 +157,10 @@ impl Database {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         c.busy_timeout(std::time::Duration::from_secs(3))?;
-        c.execute_batch(r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::backup_before_session_numbers(&tx, path)?;
+        tx.execute_batch(r#"
             CREATE TABLE IF NOT EXISTS sessions (
               id TEXT PRIMARY KEY, owner TEXT NOT NULL, agent TEXT NOT NULL,
               project TEXT NOT NULL, agent_session TEXT, subject TEXT NOT NULL,
@@ -177,11 +208,11 @@ impl Database {
                 if error.kind() != std::io::ErrorKind::NotFound { return Err(error.into()); }
             }
         }
-        let mut column_stmt=c.prepare("PRAGMA table_info(sessions)")?;
+        let mut column_stmt=tx.prepare("PRAGMA table_info(sessions)")?;
         let columns=column_stmt.query_map([], |r| r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
         drop(column_stmt);
-        if !columns.iter().any(|name| name == "cwd") { c.execute("ALTER TABLE sessions ADD COLUMN cwd TEXT", [])?; }
-        c.execute_batch("CREATE TABLE IF NOT EXISTS mail_cursors (mailbox TEXT PRIMARY KEY, last_uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL);
+        if !columns.iter().any(|name| name == "cwd") { tx.execute("ALTER TABLE sessions ADD COLUMN cwd TEXT", [])?; }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS mail_cursors (mailbox TEXT PRIMARY KEY, last_uid INTEGER NOT NULL, uid_validity INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS local_replies (
                 message_id TEXT PRIMARY KEY, sender TEXT NOT NULL, mailbox TEXT NOT NULL,
                 refs TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL,
@@ -194,12 +225,12 @@ impl Database {
               alias_mid TEXT PRIMARY KEY, ema_mid TEXT NOT NULL, session_id TEXT,
               created_at INTEGER NOT NULL);
         ")?;
-        let mut outbox_stmt=c.prepare("PRAGMA table_info(outbox)")?;
+        let mut outbox_stmt=tx.prepare("PRAGMA table_info(outbox)")?;
         let outbox_cols=outbox_stmt.query_map([], |r|r.get::<_,String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(outbox_stmt);
         if !outbox_cols.iter().any(|name|name=="source") {
-            c.execute("ALTER TABLE outbox ADD COLUMN source TEXT NOT NULL DEFAULT 'task'",[])?;
+            tx.execute("ALTER TABLE outbox ADD COLUMN source TEXT NOT NULL DEFAULT 'task'",[])?;
         }
         for (name, definition) in [
             ("sender", "TEXT NOT NULL DEFAULT ''"),
@@ -210,92 +241,140 @@ impl Database {
             ("job_id", "TEXT"),
         ] {
             if !outbox_cols.iter().any(|column| column == name) {
-                c.execute(&format!("ALTER TABLE outbox ADD COLUMN {name} {definition}"), [])?;
+                tx.execute(&format!("ALTER TABLE outbox ADD COLUMN {name} {definition}"), [])?;
             }
         }
         // Classify legacy outbox rows by source so history badges keep working after the kind migration.
-        c.execute("UPDATE outbox SET kind='hook' WHERE kind='' AND source='hook'", [])?;
-        c.execute("UPDATE outbox SET kind='test' WHERE kind='' AND source='test'", [])?;
-        c.execute("UPDATE outbox SET kind='result' WHERE kind='' AND source='task'", [])?;
-        let mut inbox_stmt=c.prepare("PRAGMA table_info(mail_inbox)")?;
+        tx.execute("UPDATE outbox SET kind='hook' WHERE kind='' AND source='hook'", [])?;
+        tx.execute("UPDATE outbox SET kind='test' WHERE kind='' AND source='test'", [])?;
+        tx.execute("UPDATE outbox SET kind='result' WHERE kind='' AND source='task'", [])?;
+        let mut inbox_stmt=tx.prepare("PRAGMA table_info(mail_inbox)")?;
         let inbox_cols=inbox_stmt.query_map([], |r|r.get::<_,String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(inbox_stmt);
         if !inbox_cols.iter().any(|name|name=="kind") {
-            c.execute("ALTER TABLE mail_inbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'unrelated'",[])?;
+            tx.execute("ALTER TABLE mail_inbox ADD COLUMN kind TEXT NOT NULL DEFAULT 'unrelated'",[])?;
         }
         // Older threaded replies have a creation time in messages; other old rows do not.
-        c.execute("UPDATE outbox SET created_at=(SELECT created_at FROM messages WHERE messages.message_id=outbox.message_id) WHERE created_at IS NULL", [])?;
+        tx.execute("UPDATE outbox SET created_at=(SELECT created_at FROM messages WHERE messages.message_id=outbox.message_id) WHERE created_at IS NULL", [])?;
         // A test interrupted after SMTP acceptance cannot safely be sent again automatically.
-        c.execute("UPDATE outbox SET state='unknown' WHERE source='test' AND state='sending'", [])?;
-        let mut jobs_stmt=c.prepare("PRAGMA table_info(jobs)")?;
+        tx.execute("UPDATE outbox SET state='unknown' WHERE source='test' AND state='sending'", [])?;
+        let mut jobs_stmt=tx.prepare("PRAGMA table_info(jobs)")?;
         let jobs_cols=jobs_stmt.query_map([], |r|r.get::<_,String>(1))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(jobs_stmt);
         if !jobs_cols.iter().any(|name|name=="ack_outbox_id") {
-            c.execute("ALTER TABLE jobs ADD COLUMN ack_outbox_id TEXT",[])?;
+            tx.execute("ALTER TABLE jobs ADD COLUMN ack_outbox_id TEXT",[])?;
         }
         if !jobs_cols.iter().any(|name|name=="cancel_requested") {
-            c.execute("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",[])?;
+            tx.execute("ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0",[])?;
         }
         if !jobs_cols.iter().any(|name|name=="interruption_receipt_pending") {
-            c.execute("ALTER TABLE jobs ADD COLUMN interruption_receipt_pending INTEGER NOT NULL DEFAULT 0",[])?;
+            tx.execute("ALTER TABLE jobs ADD COLUMN interruption_receipt_pending INTEGER NOT NULL DEFAULT 0",[])?;
         }
-        // Preserve a private pre-migration snapshot for existing job history. VACUUM
-        // INTO includes committed WAL data; the migration below is transactional.
-        if !jobs_cols.iter().any(|name|name=="display_no") &&
-            c.query_row("SELECT EXISTS(SELECT 1 FROM jobs)",[],|r|r.get::<_,bool>(0))?{
-            let backup=path.with_extension(format!("before-task-numbers-{}.sqlite3",Uuid::new_v4()));
-            let mut options=std::fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-            drop(options.open(&backup)?);
-            if let Err(error)=c.execute("VACUUM INTO ?1",[backup.to_string_lossy().as_ref()]){
-                let _=std::fs::remove_file(&backup);
-                return Err(error.into());
+        // Preserve existing task numbers and mailbox ownership.
+        for (name,definition) in [("display_no","INTEGER"),("task_mailbox","TEXT NOT NULL DEFAULT ''"),("task_owner","TEXT NOT NULL DEFAULT ''"),("task_subject","TEXT NOT NULL DEFAULT ''"),("created_at","INTEGER")]{
+            if !jobs_cols.iter().any(|column|column==name){
+                tx.execute(&format!("ALTER TABLE jobs ADD COLUMN {name} {definition}"),[])?;
             }
         }
-        // Additive task ledger migration, scoped by this local database and mailbox.
-        // Existing UUIDs and Agent sessions remain unchanged.
-        {
-            let tx=c.transaction()?;
-            for (name,definition) in [("display_no","INTEGER"),("task_mailbox","TEXT NOT NULL DEFAULT ''"),("task_owner","TEXT NOT NULL DEFAULT ''"),("task_subject","TEXT NOT NULL DEFAULT ''"),("created_at","INTEGER")]{
-                if !jobs_cols.iter().any(|column|column==name){
-                    tx.execute(&format!("ALTER TABLE jobs ADD COLUMN {name} {definition}"),[])?;
-                }
-            }
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS task_sequences(mailbox TEXT PRIMARY KEY, high_water INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS task_query_events(mailbox TEXT NOT NULL, incoming_mid TEXT NOT NULL, PRIMARY KEY(mailbox,incoming_mid));
-                CREATE UNIQUE INDEX IF NOT EXISTS job_display_no ON jobs(task_mailbox,display_no);
-                CREATE INDEX IF NOT EXISTS jobs_owner_and_number ON jobs(task_mailbox,task_owner,display_no);")?;
-            tx.execute("UPDATE jobs SET task_mailbox=COALESCE((SELECT lower(trim(o.sender)) FROM outbox o WHERE o.id=jobs.ack_outbox_id AND (EXISTS(SELECT 1 FROM mail_inbox i WHERE i.message_id=o.in_reply_to AND lower(i.mailbox)=lower(o.sender) AND lower(i.sender)=lower(o.recipient)) OR EXISTS(SELECT 1 FROM local_replies l WHERE l.message_id=o.in_reply_to AND lower(l.mailbox)=lower(o.sender) AND lower(l.sender)=lower(o.recipient)))),''),
-                task_owner=COALESCE((SELECT lower(s.owner) FROM sessions s WHERE s.id=jobs.session_id),''),
-                task_subject=COALESCE((SELECT s.subject FROM sessions s WHERE s.id=jobs.session_id),''),
-                created_at=COALESCE((SELECT o.created_at FROM outbox o WHERE o.id=jobs.ack_outbox_id),started_at,completed_at)
-                WHERE display_no IS NULL",[])?;
-            // Only known mailbox history is eligible for remote disclosure. Unknown old rows
-            // receive a private local sequence; they cannot appear in any mailbox query.
-            let legacy={
-                let mut st=tx.prepare("SELECT id,task_mailbox FROM jobs WHERE display_no IS NULL ORDER BY rowid")?;
-                let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            tx.execute("INSERT INTO task_sequences(mailbox,high_water) SELECT task_mailbox,MAX(display_no) FROM jobs WHERE display_no IS NOT NULL GROUP BY task_mailbox
-                ON CONFLICT(mailbox) DO UPDATE SET high_water=MAX(high_water,excluded.high_water)",[])?;
-            for (id,mailbox) in legacy{
-                let number=Self::next_task_no(&tx,&mailbox)?;
-                tx.execute("UPDATE jobs SET display_no=?1 WHERE id=?2",params![number,id])?;
-            }
-            tx.commit()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS task_sequences(mailbox TEXT PRIMARY KEY, high_water INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS task_query_events(mailbox TEXT NOT NULL, incoming_mid TEXT NOT NULL, PRIMARY KEY(mailbox,incoming_mid));
+            CREATE UNIQUE INDEX IF NOT EXISTS job_display_no ON jobs(task_mailbox,display_no);
+            CREATE INDEX IF NOT EXISTS jobs_owner_and_number ON jobs(task_mailbox,task_owner,display_no);")?;
+        tx.execute("UPDATE jobs SET task_mailbox=COALESCE((SELECT lower(trim(o.sender)) FROM outbox o WHERE o.id=jobs.ack_outbox_id AND (EXISTS(SELECT 1 FROM mail_inbox i WHERE i.message_id=o.in_reply_to AND lower(i.mailbox)=lower(o.sender) AND lower(i.sender)=lower(o.recipient)) OR EXISTS(SELECT 1 FROM local_replies l WHERE l.message_id=o.in_reply_to AND lower(l.mailbox)=lower(o.sender) AND lower(l.sender)=lower(o.recipient)))),''),
+            task_owner=COALESCE((SELECT lower(s.owner) FROM sessions s WHERE s.id=jobs.session_id),''),
+            task_subject=COALESCE((SELECT s.subject FROM sessions s WHERE s.id=jobs.session_id),''),
+            created_at=COALESCE((SELECT o.created_at FROM outbox o WHERE o.id=jobs.ack_outbox_id),started_at,completed_at)
+            WHERE display_no IS NULL",[])?;
+        // Only known mailbox history is eligible for remote disclosure. Unknown old rows
+        // receive a private local sequence; they cannot appear in any mailbox query.
+        let legacy={
+            let mut st=tx.prepare("SELECT id,task_mailbox FROM jobs WHERE display_no IS NULL ORDER BY rowid")?;
+            let rows=st.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute("INSERT INTO task_sequences(mailbox,high_water) SELECT task_mailbox,MAX(display_no) FROM jobs WHERE display_no IS NOT NULL GROUP BY task_mailbox
+            ON CONFLICT(mailbox) DO UPDATE SET high_water=MAX(high_water,excluded.high_water)",[])?;
+        for (id,mailbox) in legacy{
+            let number=Self::next_task_no(&tx,&mailbox)?;
+            tx.execute("UPDATE jobs SET display_no=?1 WHERE id=?2",params![number,id])?;
+        }
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS session_sequences(
+            mailbox TEXT PRIMARY KEY, high_water INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_numbers(
+            mailbox TEXT NOT NULL, session_id TEXT NOT NULL REFERENCES sessions(id),
+            display_no INTEGER NOT NULL, PRIMARY KEY(mailbox,session_id), UNIQUE(mailbox,display_no));
+            CREATE INDEX IF NOT EXISTS jobs_mailbox_session_number ON jobs(task_mailbox,session_id,display_no DESC);")?;
+        // The original foreign key is the only source of session identity.
+        let unmapped = {
+            let mut st = tx.prepare("SELECT j.task_mailbox,j.session_id
+                FROM jobs j JOIN sessions s ON s.id=j.session_id
+                LEFT JOIN session_numbers n ON n.mailbox=j.task_mailbox AND n.session_id=j.session_id
+                WHERE n.session_id IS NULL
+                GROUP BY j.task_mailbox,j.session_id ORDER BY s.created_at,s.rowid")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for (mailbox, session_id) in unmapped {
+            Self::session_no(&tx, &mailbox, &session_id)?;
         }
         // Mark only newly interrupted jobs for a one-time receipt, not historical ones.
         // Never replay an interrupted agent run without human intervention.
-        c.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1 WHERE state='running'",[])?;
+        tx.execute("UPDATE jobs SET state='interrupted',completed_at=strftime('%s','now'),interruption_receipt_pending=1 WHERE state='running'",[])?;
         // A historical or unsent progress report is not a current observation after restart.
-        c.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND state='queued'", [])?;
+        tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND state='queued'", [])?;
+        tx.commit()?;
         Ok(Self(Mutex::new(c)))
     }
+    fn backup_before_session_numbers(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<()> {
+        let has_jobs: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs')",
+            [], |r| r.get(0),
+        )?;
+        let migrated: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_numbers')",
+            [], |r| r.get(0),
+        )?;
+        if !has_jobs || migrated || !tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |r| r.get::<_, bool>(0))? {
+            return Ok(());
+        }
+        // Read the committed WAL snapshot through a second connection while the
+        // immediate transaction holds the writer lock, before any schema changes.
+        let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let backup = path.with_extension(format!("before-session-numbers-{}.sqlite3", Uuid::new_v4()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        drop(options.open(&backup)?);
+        if let Err(error) = source.execute("VACUUM INTO ?1", [backup.to_string_lossy().as_ref()]) {
+            let _ = std::fs::remove_file(&backup);
+            return Err(error).context("back up EMA history before numbering migration");
+        }
+        Ok(())
+    }
+
+    fn session_no(tx: &rusqlite::Transaction<'_>, mailbox: &str, session_id: &str) -> Result<i64> {
+        if let Some(number) = tx.query_row(
+            "SELECT display_no FROM session_numbers WHERE mailbox=?1 AND session_id=?2",
+            params![mailbox, session_id], |r| r.get(0),
+        ).optional()? {
+            return Ok(number);
+        }
+        let number: i64 = tx.query_row(
+            "INSERT INTO session_sequences(mailbox,high_water) VALUES(?1,1)
+             ON CONFLICT(mailbox) DO UPDATE SET high_water=high_water+1 RETURNING high_water",
+            [mailbox], |r| r.get(0),
+        )?;
+        tx.execute("INSERT INTO session_numbers(mailbox,session_id,display_no) VALUES(?1,?2,?3)",
+            params![mailbox, session_id, number])?;
+        Ok(number)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.0.lock().map_err(|_| anyhow::anyhow!("database mutex poisoned"))
     }
@@ -381,7 +460,7 @@ impl Database {
         agent: &str, project: &str, subject: &str, prompt: &str, cwd: Option<&str>, enqueue: bool,
         mailbox: &str, task: &str, hook: Option<&HookReport>, language: &str) -> Result<Option<String>> {
         let mut c = self.lock()?;
-        let tx = c.transaction()?;
+        let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let session_id = existing.map(|s| s.id.clone()).unwrap_or_else(|| Uuid::new_v4().to_string());
         if existing.is_none() {
             let root=hook.map(|report|report.message_id.as_str()).unwrap_or(mid);
@@ -405,6 +484,7 @@ impl Database {
         let job_id=Uuid::new_v4().to_string();
         let task_mailbox=mailbox.trim().to_ascii_lowercase();
         let task_owner=owner.trim().to_ascii_lowercase();
+        let session_no=Self::session_no(&tx,&task_mailbox,&session_id)?;
         let display_no=Self::next_task_no(&tx,&task_mailbox)?;
         let task_subject=fmt::single_line(&crate::mail::redact_access_codes(subject),120);
         let outbox_id=Uuid::new_v4().to_string();
@@ -416,7 +496,7 @@ impl Database {
             else { text(language, "请回复项目名称，或在首行写 工作目录：绝对路径。", "Reply with the project name, or put EMA-Cwd: absolute path on the first line.") };
         let body = fmt::task_report(language, &session, &job_id, text(language, "已收到本次指令。", "Your instruction has been received."), status,
             &[(text(language, "本次指令", "Instruction"), &fmt::excerpt(task, fmt::TASK_LIMIT, language))], next);
-        let body=format!("#{display_no} · {body}");
+        let body=format!("S{session_no} · T{display_no} · {body}");
         let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
         let out_mid=format!("<ema-{}@{}>",Uuid::new_v4(),domain);
         let root=existing.map(|s|s.root_mid.as_str())
@@ -490,32 +570,74 @@ impl Database {
     }
     /// Local task workspace: use job identity, not subject or email threads.
     /// Unattributed legacy rows remain visible locally but are never remotely queryable.
+    fn task_counts(c: &Connection, scope: &str) -> Result<TaskCounts> {
+        Ok(c.query_row("SELECT
+            COUNT(CASE WHEN state='running' THEN 1 END),COUNT(CASE WHEN state='queued' THEN 1 END),
+            COUNT(CASE WHEN state='awaiting_directory' THEN 1 END),COUNT(CASE WHEN state='completed' THEN 1 END),
+            COUNT(CASE WHEN state='failed' THEN 1 END),COUNT(CASE WHEN state='interrupted' THEN 1 END)
+            FROM jobs WHERE task_mailbox=?1 OR task_mailbox=''", [scope], |r| Ok(TaskCounts {
+                running:r.get(0)?,queued:r.get(1)?,waiting:r.get(2)?,
+                completed:r.get(3)?,failed:r.get(4)?,interrupted:r.get(5)?,
+            }))?)
+    }
+
     pub fn task_list(&self,mailbox:&str,search:&str,filter:&str,offset:i64)->Result<TaskPage>{
         let c=self.lock()?;
         let scope=mailbox.trim().to_ascii_lowercase();
         let search=search.trim();
-        let number_search=search.strip_prefix('#').unwrap_or(search);
-        let number=number_search.parse::<i64>().ok().filter(|n|*n>0);
-        let (running,queued,waiting,completed,failed,interrupted)=c.query_row("SELECT
-            COUNT(CASE WHEN state='running' THEN 1 END),COUNT(CASE WHEN state='queued' THEN 1 END),
-            COUNT(CASE WHEN state='awaiting_directory' THEN 1 END),COUNT(CASE WHEN state='completed' THEN 1 END),
-            COUNT(CASE WHEN state='failed' THEN 1 END),COUNT(CASE WHEN state='interrupted' THEN 1 END)
-            FROM jobs WHERE task_mailbox=?1 OR task_mailbox=''",[&scope],
-            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        let sql=format!("SELECT {TASK_COLUMNS} FROM jobs j JOIN sessions s ON s.id=j.session_id
-           WHERE (j.task_mailbox=?1 OR j.task_mailbox='')
-             AND (?2='' OR instr(lower(j.task_subject||' '||s.subject||' '||s.agent),lower(?2))>0 OR j.display_no=?3)
-             AND (?4='all' OR (?4='active' AND j.state IN ('running','queued','awaiting_directory'))
-                  OR (?4='history' AND j.state NOT IN ('running','queued','awaiting_directory'))
-                  OR (?4='failed' AND j.state IN ('failed','interrupted'))
-                  OR j.state=?4)
-           ORDER BY CASE j.state WHEN 'running' THEN 0 WHEN 'awaiting_directory' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END,
-              j.created_at IS NULL,j.created_at DESC,j.rowid DESC LIMIT 51 OFFSET ?5");
+        let number=crate::task_query::task_number(search);
+        let session=crate::task_query::session_number(search);
+        let TaskCounts{running,queued,waiting,completed,failed,interrupted}=Self::task_counts(&c,&scope)?;
+        let sql=format!("SELECT {TASK_COLUMNS} FROM {TASK_SOURCE}
+           WHERE (j.task_mailbox=?1 OR j.task_mailbox='') AND {TASK_MATCH}
+           ORDER BY {TASK_PRIORITY},j.created_at IS NULL,j.created_at DESC,j.rowid DESC LIMIT 51 OFFSET ?6");
         let mut st=c.prepare(&sql)?;
-        let rows=st.query_map(params![scope,search,number,filter,offset.max(0)],map_task)?
+        let rows=st.query_map(params![scope,search,number,filter,session,offset.max(0)],map_task)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskPage{rows,running,queued,waiting,completed,failed,interrupted})
     }
+
+    pub fn task_groups(&self,mailbox:&str,search:&str,filter:&str,offset:i64)->Result<TaskGroupPage>{
+        let c=self.lock()?;
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let search=search.trim();
+        let sql=format!("WITH selected AS (
+            SELECT j.session_id,j.task_mailbox,MIN({TASK_PRIORITY}) AS priority,MAX(j.rowid) AS activity
+            FROM {TASK_SOURCE}
+            WHERE (j.task_mailbox=?1 OR j.task_mailbox='') AND {TASK_MATCH}
+            GROUP BY j.session_id,j.task_mailbox
+            ORDER BY priority,activity DESC LIMIT 51 OFFSET ?6
+        )
+        SELECT {TASK_COLUMNS},s.subject FROM {TASK_SOURCE}
+        JOIN selected g ON g.session_id=j.session_id AND g.task_mailbox=j.task_mailbox
+        WHERE j.rowid=(SELECT latest.rowid FROM jobs latest
+            WHERE latest.session_id=g.session_id AND latest.task_mailbox=g.task_mailbox
+            ORDER BY latest.display_no DESC,latest.rowid DESC LIMIT 1)
+        ORDER BY g.priority,g.activity DESC");
+        let mut st=c.prepare(&sql)?;
+        let mut groups=st.query_map(params![scope,search,crate::task_query::task_number(search),filter,
+            crate::task_query::session_number(search),offset.max(0)],|r|Ok(TaskGroup{latest:map_task(r)?,subject:r.get(13)?}))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more=groups.len()>50;
+        groups.truncate(50);
+        Ok(TaskGroupPage{groups,has_more,counts:Self::task_counts(&c,&scope)?})
+    }
+
+    pub fn session_tasks(&self, mailbox: &str, anchor_task: &str, search: &str, filter: &str, offset: i64) -> Result<Vec<TaskSummary>> {
+        let c=self.lock()?;
+        let scope=mailbox.trim().to_ascii_lowercase();
+        let search=search.trim();
+        let sql=format!("SELECT {TASK_COLUMNS} FROM {TASK_SOURCE}
+            JOIN jobs anchor ON anchor.session_id=j.session_id AND anchor.task_mailbox=j.task_mailbox
+            WHERE anchor.id=?1 AND (j.task_mailbox=?7 OR j.task_mailbox='') AND {TASK_MATCH}
+            ORDER BY j.display_no DESC,j.rowid DESC LIMIT 51 OFFSET ?6");
+        let mut st=c.prepare(&sql)?;
+        let rows=st.query_map(params![anchor_task,search,crate::task_query::task_number(search),filter,
+            crate::task_query::session_number(search),offset.max(0),scope],map_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Resolve the stable human task number only within the current mailbox.
     pub fn task_id_for_number(&self, mailbox: &str, number: i64) -> Result<Option<String>> {
         if number <= 0 || mailbox.trim().is_empty() { return Ok(None); }
@@ -526,11 +648,11 @@ impl Database {
     pub fn task_detail(&self,mailbox:&str,id:&str)->Result<Option<TaskDetail>>{
         let c=self.lock()?;
         let scope=mailbox.trim().to_ascii_lowercase();
-        let sql=format!("SELECT {TASK_COLUMNS},j.prompt,j.result,j.ack_outbox_id,j.session_id
-           FROM jobs j JOIN sessions s ON s.id=j.session_id
+        let sql=format!("SELECT {TASK_COLUMNS},j.prompt,j.result,j.ack_outbox_id
+           FROM {TASK_SOURCE}
            WHERE j.id=?1 AND (j.task_mailbox=?2 OR j.task_mailbox='')");
-        let Some((task,instruction,result,ack,session_id))=c.query_row(&sql,params![id,scope],|r|Ok((
-            map_task(r)?,r.get::<_,String>(11)?,r.get::<_,Option<String>>(12)?,r.get::<_,Option<String>>(13)?,r.get::<_,String>(14)?
+        let Some((task,instruction,result,ack))=c.query_row(&sql,params![id,scope],|r|Ok((
+            map_task(r)?,r.get::<_,String>(13)?,r.get::<_,Option<String>>(14)?,r.get::<_,Option<String>>(15)?
         ))).optional()? else{return Ok(None);};
         let mut st=c.prepare("SELECT 'out:'||o.id,o.kind,o.state,o.body,o.created_at,o.sent_at,o.attempts
            FROM outbox o WHERE (o.id=?1 OR o.job_id=?2) AND o.kind IN ('new_task_ack','resume_ack','progress','result')
@@ -546,11 +668,11 @@ impl Database {
                 mail.iter().find(|m|m.record_id==format!("out:{ack}")).map(|m|m.record_id.clone())
             })
         }else{None};
-        let related_sql=format!("SELECT {TASK_COLUMNS} FROM jobs j JOIN sessions s ON s.id=j.session_id
+        let related_sql=format!("SELECT {TASK_COLUMNS} FROM {TASK_SOURCE}
              WHERE j.session_id=?1 AND j.id<>?2 AND j.task_mailbox=?3
              ORDER BY j.display_no DESC LIMIT 20");
         let mut related_st=c.prepare(&related_sql)?;
-        let related=related_st.query_map(params![session_id,id,task.mailbox],map_task)?
+        let related=related_st.query_map(params![task.session_id,id,task.mailbox],map_task)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Some(TaskDetail{task,instruction,result,reply_record_id,mail,related}))
     }
@@ -773,10 +895,16 @@ impl Database {
             tx.query_row("SELECT message_id FROM messages WHERE session_id=?1 AND direction='in' ORDER BY rowid DESC LIMIT 1",[session_id],|r|r.get(0)).optional()?
         };
         let anchor=anchor.unwrap_or_else(||session.root_mid.clone());
-        let number:Option<i64>=if let Some(job)=job_id{
-            tx.query_row("SELECT display_no FROM jobs WHERE id=?1 AND session_id=?2",params![job,session_id],|r|r.get(0)).optional()?.flatten()
-        }else{None};
-        let body=number.map(|n|format!("#{n} · {body}")).unwrap_or_else(||body.to_owned());
+        let labels = if let Some(job) = job_id {
+            tx.query_row(
+                "SELECT sn.display_no,j.display_no FROM jobs j
+                 JOIN session_numbers sn ON sn.session_id=j.session_id AND sn.mailbox=j.task_mailbox
+                 WHERE j.id=?1 AND j.session_id=?2 AND j.task_mailbox=?3",
+                params![job, session_id, mailbox.trim().to_ascii_lowercase()],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ).optional()?
+        } else { None };
+        let body = labels.map(|(s,t)| format!("S{s} · T{t} · {body}")).unwrap_or_else(|| body.to_owned());
         let refs = if session.root_mid == anchor { session.root_mid.clone() }
             else { format!("{} {}",session.root_mid,anchor) };
         tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,sender,created_at,kind,job_id)
@@ -879,22 +1007,28 @@ impl Database {
             COUNT(CASE WHEN state='failed' THEN 1 END),COUNT(CASE WHEN state='interrupted' THEN 1 END)
             FROM jobs WHERE task_mailbox=?1 AND (?2 OR task_owner=?3)",params![scope,admin,owner],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        let (one,before)=match query{Query::One(n)=>(Some(n),None),Query::History(n)=>(None,n),_=>(None,None)};
+        let (one,before,session)=match query {
+            Query::One(n)=>(Some(n),None,None),
+            Query::History(n)=>(None,n,None),
+            Query::Session(n)=>(None,None,Some(n)),
+            _=>(None,None,None),
+        };
         let rows=if query==Query::Invalid{Vec::new()}else{
             let mut st=tx.prepare("SELECT j.display_no,s.agent,j.task_subject,j.state,j.created_at,j.started_at,j.completed_at,
                 (SELECT o.state FROM outbox o WHERE o.job_id=j.id AND o.kind='result' ORDER BY o.rowid DESC LIMIT 1),
-                i.original_date,i.created_at,a.sent_at,r.created_at,r.sent_at
+                i.original_date,i.created_at,a.sent_at,r.created_at,r.sent_at,sn.display_no
                 FROM jobs j JOIN sessions s ON s.id=j.session_id
+                LEFT JOIN session_numbers sn ON sn.session_id=j.session_id AND sn.mailbox=j.task_mailbox
                 LEFT JOIN outbox a ON a.id=j.ack_outbox_id
                 LEFT JOIN mail_inbox i ON i.rowid=(SELECT mi.rowid FROM mail_inbox mi
                     WHERE lower(mi.mailbox)=j.task_mailbox AND mi.message_id=a.in_reply_to
                     ORDER BY mi.created_at,mi.rowid LIMIT 1)
                 LEFT JOIN outbox r ON r.id=(SELECT ro.id FROM outbox ro WHERE ro.job_id=j.id AND ro.kind='result' ORDER BY ro.rowid DESC LIMIT 1)
                 WHERE j.task_mailbox=?1 AND (?2 OR j.task_owner=?3) AND j.display_no IS NOT NULL
-                AND (?4 IS NULL OR j.display_no=?4) AND (?5 IS NULL OR j.display_no<?5)
+                AND (?4 IS NULL OR j.display_no=?4) AND (?5 IS NULL OR j.display_no<?5) AND (?7 IS NULL OR sn.display_no=?7)
                 ORDER BY CASE WHEN ?6 AND j.state IN ('running','queued','awaiting_directory') THEN 0 ELSE 1 END, j.display_no DESC LIMIT 21")?;
-            let mapped=st.query_map(params![scope,admin,owner,one,before,query==Query::Active],|r|Ok(Row{
-                number:r.get(0)?,agent:r.get(1)?,subject:r.get(2)?,state:r.get(3)?,created:r.get(4)?,started:r.get(5)?,finished:r.get(6)?,result_delivery:r.get(7)?,
+            let mapped=st.query_map(params![scope,admin,owner,one,before,query==Query::Active,session],|r|Ok(Row{
+                number:r.get(0)?,session_number:r.get(13)?,agent:r.get(1)?,subject:r.get(2)?,state:r.get(3)?,created:r.get(4)?,started:r.get(5)?,finished:r.get(6)?,result_delivery:r.get(7)?,
                 sender_date:r.get::<_,Option<String>>(8)?.and_then(|v|chrono::DateTime::parse_from_rfc2822(&v).ok()).map(|v|v.timestamp()),
                 received:r.get(9)?,ack_sent:r.get(10)?,result_queued:r.get(11)?,result_sent:r.get(12)?
             }))?;
@@ -922,10 +1056,12 @@ impl Database {
         let tx=c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx.execute("INSERT OR IGNORE INTO task_query_events(mailbox,incoming_mid) VALUES(?1,?2)",params![scope,incoming_mid])?==0{return Ok(false);}
         let body=if let Some(n)=number{
-            let id:Option<String>=tx.query_row("SELECT id FROM jobs WHERE task_mailbox=?1 AND task_owner=?2 AND display_no=?3",
-                params![scope,owner,n],|r|r.get(0)).optional()?;
-            let result=if let Some(id)=id{
-                Self::interrupt_in(&tx,&id,mailbox,Some(recipient),interrupt_reason(language))?
+            let task:Option<(String,Option<i64>)>=tx.query_row("SELECT j.id,sn.display_no FROM jobs j
+                LEFT JOIN session_numbers sn ON sn.session_id=j.session_id AND sn.mailbox=j.task_mailbox
+                WHERE j.task_mailbox=?1 AND j.task_owner=?2 AND j.display_no=?3",
+                params![scope,owner,n],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            let result=if let Some((id,_))=&task{
+                Self::interrupt_in(&tx,id,mailbox,Some(recipient),interrupt_reason(language))?
             }else{"not_found"};
             let status=match result{
                 "requested"=>text(language,"已请求中断；待本机 Agent 进程停止后另发结果。","Interrupt requested; a result follows when the local Agent stops."),
@@ -934,8 +1070,11 @@ impl Database {
                 "unsupported"=>text(language,"此运行中的远程会话不支持安全中断，请到 Agent 内停止。","This running remote session cannot be interrupted safely; stop it in the Agent."),
                 _=>text(language,"未找到你在本设备邮箱中的任务。","No matching task owned by you in this device mailbox."),
             };
-            format!("#{n} · {status}")
-        }else{text(language,"未执行。请发送主题 EMA Cancel <任务号>，正文第一行 EMA-Device: <设备ID>。","No action taken. Use subject EMA Cancel <task number> and first body line EMA-Device: <device ID>.").to_owned()};
+            match task.and_then(|(_,session)|session) {
+                Some(s) => format!("S{s} · T{n} · {status}"),
+                None => format!("T{n} · {status}"),
+            }
+        }else{text(language,"未执行。请发送主题 EMA Cancel T<任务号>，正文第一行 EMA-Device: <设备ID>。","No action taken. Use subject EMA Cancel T<task number> and first body line EMA-Device: <device ID>.").to_owned()};
         let domain=mailbox.split('@').nth(1).unwrap_or("localhost");
         let mid=format!("<ema-cancel-{}@{}>",Uuid::new_v4(),domain);
         tx.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,source,sender,created_at,kind)

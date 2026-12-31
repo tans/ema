@@ -6,19 +6,20 @@ use std::{path::Path, process::ExitCode, time::{Duration, Instant}};
 const HELP: &str = "EMA local CLI
 Usage:
   ema --version
-  ema status [--json]
+  ema status [T<number>] [--json]
   ema agents list [--json]
   ema tasks list [--state active|all|history|queued|running|awaiting_directory|completed|failed|interrupted|resolved] [--search TEXT] [--offset N] [--json]
-  ema tasks show <number> [--json]
-  ema tasks cancel <number> [--json]
-  ema tasks wait <number> [--timeout SECONDS] [--json]
+  ema tasks show T<number> [--json]
+  ema tasks cancel T<number> [--json]
+  ema tasks wait T<number> [--timeout SECONDS] [--json]
   ema --help
+Task arguments also accept #number and bare numbers. List search accepts S<number>.
 --output json is equivalent to --json. Start EMA Desktop before querying.
 Exit codes: 0 success, 2 invalid request, 3 unavailable/other error, 4 wait timeout, 5 task failed/interrupted, 6 task not found.";
 
 enum Action { Query(Command), Wait(i64,u64), Version, Help }
 fn number(raw: &str) -> Result<i64,String> {
-    raw.strip_prefix('#').unwrap_or(raw).parse::<i64>().ok().filter(|v|*v>0)
+    ema_core::task_query::task_number(raw)
         .ok_or_else(|| "A positive task number is required".into())
 }
 fn parse(args: &[String]) -> Result<Action,String> {
@@ -27,6 +28,7 @@ fn parse(args: &[String]) -> Result<Action,String> {
         []|["--help"]|["-h"]|["help"] => Ok(Action::Help),
         ["--version"]|["version"] => Ok(Action::Version),
         ["status"] => Ok(Action::Query(Command::Status)),
+        ["status",n] => Ok(Action::Query(Command::Show{number:number(n)?})),
         ["agents","list"] => Ok(Action::Query(Command::Agents)),
         ["tasks","show",n] => Ok(Action::Query(Command::Show{number:number(n)?})),
         ["tasks","cancel",n] => Ok(Action::Query(Command::Cancel{number:number(n)?})),
@@ -152,6 +154,9 @@ mod tests {
     fn commands_validate_options(){
         assert!(matches!(parse(&args(&["tasks","show","#12"])),Ok(Action::Query(Command::Show{number:12}))));
         assert!(matches!(parse(&args(&["tasks","wait","12","--timeout","2"])),Ok(Action::Wait(12,2))));
+        assert!(matches!(parse(&args(&["status","t12"])),Ok(Action::Query(Command::Show{number:12}))));
+        assert!(matches!(parse(&args(&["tasks","cancel","T12"])),Ok(Action::Query(Command::Cancel{number:12}))));
+        assert!(parse(&args(&["tasks","cancel","S12"])).is_err());
         assert!(parse(&args(&["tasks","submit"])).is_err());
         assert!(matches!(parse(&args(&["tasks","cancel","#12"])),Ok(Action::Query(Command::Cancel{number:12}))));
         assert!(parse(&args(&["tasks","cancel","0"])).is_err());

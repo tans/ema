@@ -626,7 +626,8 @@ mod mail_regression_tests {
         gateway.work_once(cfg.clone()).await.unwrap();
         let prompt=std::fs::read_to_string(cwd.join("task-input.txt")).unwrap();
         assert!(prompt.contains("请盘点常用服务器项目")&&prompt.contains("AGENTS.md")&&prompt.contains("MEMORY.md"));
-        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|m|m.kind=="result"&&m.body.contains("inventory OK")));
+        let result=gateway.database.pending_outbox(true).unwrap().into_iter().find(|m|m.kind=="result").unwrap();
+        assert!(result.body.contains("S1 · T1")&&result.body.contains("inventory OK"));
         let mut second=incoming("另一条普通任务");
         second.message_id="<second-default@test>".into();
         second.subject="codex General request".into();
@@ -635,9 +636,19 @@ mod mail_regression_tests {
         assert_eq!(session.cwd,second_session.cwd);
         let mut reply=incoming("继续任务");
         reply.message_id="<default-reply@test>".into();
-        reply.references=vec![message.message_id];
+        let alias="<tencent_rewritten@test>";
+        let mut echo=incoming(&result.body);
+        echo.message_id=alias.into();
+        echo.ema_message_id=Some(result.message_id);
+        assert_eq!(gateway.on_message(&cfg,echo).await.unwrap(),"echo");
+        reply.references=vec![alias.into()];
         reply.subject="Re: codex 盘点常用服务器项目".into();
-        assert_eq!(gateway.on_message(&cfg,reply).await.unwrap(),"queued");
+        assert_eq!(gateway.on_message(&cfg,reply.clone()).await.unwrap(),"queued");
+        assert_eq!(gateway.on_message(&cfg,reply).await.unwrap(),"duplicate");
+        let task=gateway.database.task_list(&cfg.mail.address,"T3","all",0).unwrap().rows.pop().unwrap();
+        assert_eq!(task.session_id,session.id);
+        assert_eq!(task.session_number,Some(1));
+        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|m|m.kind=="resume_ack"&&m.body.contains("S1 · T3")));
         let mut same_name=cfg.clone();
         let a=dir.join("a").join("ema-test-ambiguous-xyz");
         let b=dir.join("b").join("ema-test-ambiguous-xyz");
@@ -757,8 +768,11 @@ mod mail_regression_tests {
         q.body=format!("EMA-Device: {}",gateway.device_id().unwrap());
         q.message_id="<cancel-not-owner@test>".into();q.sender="other@example.com".into();
         assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
+        q.sender=owner.clone();
+        q.subject="EMA Cancel S1".into();q.message_id="<cancel-session-number@test>".into();
+        assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
         assert_eq!(gateway.database.stats().unwrap().pending_jobs,2);
-        q.sender=owner.clone();q.message_id="<cancel-ok@test>".into();
+        q.subject="EMA Cancel #1".into();q.message_id="<cancel-ok@test>".into();
         assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
         assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
         let first=gateway.database.task_id_for_number(&owner,1).unwrap().unwrap();
@@ -777,6 +791,10 @@ mod mail_regression_tests {
         let next=gateway.database.claim().unwrap().unwrap();
         assert_eq!(next.id,gateway.database.task_id_for_number(&owner,2).unwrap().unwrap());
         gateway.database.finish(&next.id,true,"done").unwrap();
+        q.subject="EMA Interrupt T2".into();q.message_id="<cancel-t-terminal@test>".into();
+        assert_eq!(gateway.on_message(&cfg,q).await.unwrap(),"task_query");
+        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|r|
+            r.in_reply_to=="<cancel-t-terminal@test>" && r.body.contains("S1 · T2 · Task already ended")));
         assert_eq!(gateway.database.request_interrupt(&next.id,&owner,"interrupt").unwrap(),"terminal");
         assert!(gateway.database.claim().unwrap().is_none());
         drop(gateway);std::fs::remove_dir_all(dir).unwrap();
@@ -850,19 +868,19 @@ mod mail_regression_tests {
         let out=gateway.database.pending_outbox(true).unwrap();
         let query=out.iter().filter(|r|r.kind=="query").collect::<Vec<_>>();
         assert_eq!(query.len(),1);
-        assert!(query[0].body.contains("#1 · PI")&&query[0].body.contains("#2 · CODEX"));
+        assert!(query[0].body.contains("S1 · T1 · PI")&&query[0].body.contains("S2 · T2 · CODEX"));
         assert!(!query[0].body.contains("PrivateOther")&&!query[0].body.contains("DifferentMailbox"));
         assert_eq!(gateway.database.stats().unwrap().pending_jobs,4);
-        assert!(out.iter().any(|r|r.body.starts_with("#1 · Queued · PI")));
+        assert!(out.iter().any(|r|r.body.starts_with("S1 · T1 · Queued · PI")));
         // A query while a real Agent job is running still returns immediately, and
         // a follow-up in the same native session gets its own unique task number.
         for ack in out.iter().filter(|r|r.kind=="new_task_ack"){
             gateway.database.outbox_result(&ack.id,None,0,true,&owner).unwrap();
         }
         let job=gateway.database.claim().unwrap().unwrap();
-        q.message_id="<query-one@test>".into();q.subject="EMA Task 1".into();
+        q.message_id="<query-one@test>".into();q.subject="EMA Task #1".into();
         assert_eq!(gateway.on_message(&cfg,q.clone()).await.unwrap(),"task_query");
-        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|r|r.kind=="query"&&r.body.contains("#1 · PI · Running")));
+        assert!(gateway.database.pending_outbox(true).unwrap().iter().any(|r|r.kind=="query"&&r.body.contains("S1 · T1 · PI · Running")));
         gateway.database.finish(&job.id,true,"OK").unwrap();
         let session=gateway.database.session(&s1).unwrap();
         gateway.database.store_inbound("<follow@test>",&owner,Some(&session),"pi","_agent_memory",
@@ -870,10 +888,19 @@ mod mail_regression_tests {
         drop(gateway);
         let reopened=Gateway::open(dir.clone()).unwrap();
         let mut q2=q.clone();q2.message_id="<query-history@test>".into();q2.subject="EMA Tasks History".into();
+        assert_eq!(reopened.on_message(&cfg,q2.clone()).await.unwrap(),"task_query");
+        q2.message_id="<query-session@test>".into();q2.subject="EMA Session S1".into();
+        assert_eq!(reopened.on_message(&cfg,q2.clone()).await.unwrap(),"task_query");
+        q2.message_id="<query-T@test>".into();q2.subject="EMA Status T4".into();
         assert_eq!(reopened.on_message(&cfg,q2).await.unwrap(),"task_query");
         let out=reopened.database.pending_outbox(true).unwrap();
-        assert!(out.iter().any(|r|r.body.starts_with("#4 · Queued · PI")));
-        assert!(out.iter().any(|r|r.kind=="query"&&r.body.contains("#1 · PI · Completed")&&r.body.contains("#4 · PI")));
+        assert!(out.iter().any(|r|r.body.starts_with("S1 · T4 · Queued · PI")));
+        assert!(out.iter().any(|r|r.kind=="query"&&r.body.contains("S1 · T1 · PI · Completed")&&r.body.contains("S1 · T4 · PI")));
+        let by_session=out.iter().find(|r|r.in_reply_to=="<query-session@test>").unwrap();
+        assert!(by_session.body.contains("S1 · T1")&&by_session.body.contains("S1 · T4"));
+        assert!(!by_session.body.contains("S2 · T2")&&!by_session.body.contains("DifferentMailbox"));
+        let by_task=out.iter().find(|r|r.in_reply_to=="<query-T@test>").unwrap();
+        assert!(by_task.body.contains("S1 · T4")&&!by_task.body.contains("S1 · T1"));
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -897,13 +924,21 @@ mod mail_regression_tests {
         let list=db.task_list(owner,"","all",0).unwrap();
         assert_eq!(list.rows.len(),2);
         assert_eq!((list.queued,list.completed),(1,1));
+        let groups=db.task_groups(owner,"T1","all",0).unwrap();
+        assert_eq!(groups.groups.len(),1);
+        let latest=&groups.groups[0].latest;
+        assert_eq!((latest.session_number,latest.number),(Some(1),Some(2)));
+        assert_eq!(latest.state,"queued");
+        let rows=db.session_tasks(owner,&latest.id,"S1","all",0).unwrap();
+        assert_eq!(rows.iter().map(|r|r.number).collect::<Vec<_>>(),vec![Some(2),Some(1)]);
+        assert!(db.session_tasks("other@example.com",&latest.id,"","all",0).unwrap().is_empty());
         assert_eq!(db.task_list(owner,"#1","all",0).unwrap().rows.len(),1);
         let detail=db.task_detail(owner,&job.id).unwrap().unwrap();
         assert_eq!(detail.instruction,"First prompt");
         assert_eq!(detail.result.as_deref(),Some("Done"));
         assert_eq!(detail.related.len(),1);
         assert!(detail.mail.iter().any(|m|m.kind=="new_task_ack"));
-        assert!(detail.mail.iter().any(|m|m.kind=="result"));
+        assert!(detail.mail.iter().any(|m|m.kind=="result" && m.body.contains("S1 · T1 · Done")));
         assert!(detail.mail.iter().all(|m|!m.body.contains("Second prompt")));
         assert!(db.task_detail("other@example.com",&job.id).unwrap().is_none());
         drop(gateway);

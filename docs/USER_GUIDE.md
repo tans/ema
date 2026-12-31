@@ -121,11 +121,12 @@ ema --version
 ema status --json
 ema agents list --json
 ema tasks list --state active --json
-ema tasks show 12 --json
-ema tasks wait 12 --timeout 120 --json
+ema tasks list --search S2 --json
+ema tasks show T12 --json
+ema tasks wait T12 --timeout 120 --json
 ```
 
-`--output json` 等同于 `--json`，任务号与工作台和邮件一致；`wait` 只等待、不重试。`ema tasks cancel 12 --json` 请求中断本机当前邮箱的任务 #12，随后用 `show` 确认终态。跨设备仍使用邮件。参见 [CLI Skill](../skills/ema-cli/SKILL.md)。
+`--output json` 等同于 `--json`，任务号与工作台和邮件一致；`wait` 只等待、不重试。`ema status T12 --json` 可查询单次状态；`ema tasks cancel T12 --json` 请求中断本机当前邮箱的 T12，随后用 `show` 确认终态。任务参数仍接受 `12` 和 `"#12"`，列表的 `--search S2` 可查会话。跨设备仍使用邮件。参见 [CLI Skill](../skills/ema-cli/SKILL.md)。
 
 ## 6. 常见问题
 
@@ -159,14 +160,18 @@ EMA 在实际开始任务后，默认于第 5、20、60 分钟发出简短进度
 
 ### 用邮件查询本机任务
 
-邮件主题写 `EMA Tasks` 查看进行中、排队及最近任务；`EMA Task 12` 查看 #12 的状态；`EMA Tasks History` 查看历史，下一页使用 `EMA Tasks History before 12`。查询无需 Agent 或模型，不会排在长任务后面，也不修改任务状态。单项查询会显示完整时间线（UTC）：邮件 Date（估计）、本机归档、受理/入队、受理回执 SMTP 接受、执行开始/结束、结果回执入队与 SMTP 接受，以及各阶段耗时。旧记录或尚未发生的时间显示 `-`，SMTP 接受并不代表收件邮箱实际收到。每台 EMA 的每个收件邮箱从 #1 递增，重启、升级和归档不会重置；原会话仍然可以通过回复邮件续接。
+邮件主题写 `EMA Tasks` 查看进行中、排队及最近任务；`EMA Task T12` 或 `EMA Status T12` 查看单次状态，`EMA Session S2` 查看该会话的最近任务；`EMA Tasks History` 查看历史，下一页使用 `EMA Tasks History before T12`。任务参数也接受原有的 `#12` 和 `12`。查询无需 Agent 或模型，不会排在长任务后面，也不修改任务状态。单项查询会显示完整时间线（UTC）：邮件 Date（估计）、本机归档、受理/入队、受理回执 SMTP 接受、执行开始/结束、结果回执入队与 SMTP 接受，以及各阶段耗时。旧记录或尚未发生的时间显示 `-`，SMTP 接受并不代表收件邮箱实际收到。
 
 默认只能查询自己发送的任务。如需明确授权某位设备管理员查看该设备邮箱中的所有任务，可在本机配置的 `task_query_admins` 邮箱数组中加入已获授权的发件人；该名单默认空且必须是 allowlist 的子集。查询回执在发送前再次验证当前邮箱及权限。旧的 `EMA Status <设备 UUID>` 查询仍然有效。共用收件邮箱的多台电脑须使用现有 `EMA-Device: <设备 ID>` 目标标记。
 
 
 ### 桌面任务工作台
 
-EMA 默认按任务显示，每个编号只占一行。正在运行、待补充和排队任务优先，状态筛选和编号搜索直接查询本机账本。点击任务可查看执行结果、耗时、受理/进度/结果邮件投递状态和时间线，也可以续接已绑定的原生 Agent 会话（新指令产生新任务编号）。旧邮件记录仍可从「邮件日志」查看，设备报到和查询回信不会创建执行任务。历史时间或归属缺失时会明确标为旧记录。
+EMA 默认按会话分组，组标题显示 S 编号和最新一次任务的状态。展开会话可查看历次 T 任务，状态筛选和编号搜索可定位相应记录。点击 T 任务可查看执行结果、耗时、受理、进度、结果回执及投递状态。直接回复原邮件续接时，会话编号保持不变，本次指令使用新的 T 编号。新邮件会话使用新的 S 编号。
+
+S 和 T 各自从 1 递增，作用域是本机 EMA 数据库及当前收件邮箱。不同收件邮箱或设备可以有相同的 S/T 编号。T12 与原任务 #12 指向同一执行记录。S 供展示和查找，中断使用 T 或原任务号。重启、升级和归档保留已分配编号。首次升级会在数据库旁创建 `ema.before-session-numbers-*.sqlite3` 快照，按既有会话映射补 S 编号。邮箱归属无法证明的历史只保留在桌面旧记录中。
+
+「邮件日志」可查看旧邮件。设备报到、查询回信和中断命令不创建执行任务。
 
 ## Per-Agent execution concurrency
 
@@ -175,6 +180,6 @@ Settings → Agent lists each Agent, subject prefix, and concurrency. Each Agent
 ## 中断任务
 
 - 任务详情点击「中断任务」，确认后仅中断此任务；历史保留。排队和待补充任务直接停止，运行中的本机 Agent 收到中断请求后停止本次 CLI 执行，再记录为已中断，释放并发槽。同会话其他任务不受影响。
-- 邮件主题：`EMA Cancel 12`，正文第一行：`EMA-Device: <设备ID>`（必填，防止共用邮箱的其他设备也中断 #12）。仅任务的原授权发件人可中断，查询管理员权限不授予中断权。
-- 本机 CLI：`ema tasks cancel 12 --json`。`requested` 表示已请求，尚未确认终态；`interrupted` 表示未执行的任务已中断；`terminal` 表示已经结束，不改变结果。
+- 邮件主题：`EMA Cancel T12`，正文第一行：`EMA-Device: <设备ID>`（必填，防止共用邮箱的其他设备也中断 T12）。仅任务的原授权发件人可中断，查询管理员权限不授予中断权。
+- 本机 CLI：`ema tasks cancel T12 --json`。`requested` 表示已请求，尚未确认终态；`interrupted` 表示未执行的任务已中断；`terminal` 表示已经结束，不改变结果。
 - 已执行的文件写入、网络操作等不会撤销；Agent 自己启动的独立进程可能继续运行。Alma 等由外部服务继续执行的运行中会话不能声称已安全中断，需直接在原 Agent 停止。

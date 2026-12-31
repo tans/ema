@@ -54,9 +54,15 @@ fn get_stats(state: tauri::State<'_, Arc<Gateway>>) -> Result<ema_core::db::Stat
     state.stats().map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn get_task_list(state:tauri::State<'_,Arc<Gateway>>,search:String,filter:String,offset:i64)->Result<ema_core::db::TaskPage,String>{
+fn get_task_list(state:tauri::State<'_,Arc<Gateway>>,search:String,filter:String,offset:i64)->Result<ema_core::db::TaskGroupPage,String>{
     let cfg=state.settings();
-    state.database.task_list(&cfg.mail.address,&search,&filter,offset).map_err(|e|e.to_string())
+    state.database.task_groups(&cfg.mail.address,&search,&filter,offset).map_err(|e|e.to_string())
+}
+#[tauri::command]
+fn get_session_tasks(state: tauri::State<'_, Arc<Gateway>>, anchor_task: String,
+    search: String, filter: String, offset: i64) -> Result<Vec<ema_core::db::TaskSummary>, String> {
+    let cfg = state.settings();
+    state.database.session_tasks(&cfg.mail.address, &anchor_task, &search, &filter, offset).map_err(|e| e.to_string())
 }
 #[tauri::command]
 fn get_task_detail(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<Option<ema_core::db::TaskDetail>,String>{
@@ -207,7 +213,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
             get_device_id,get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
-            get_task_list,get_task_detail,interrupt_task,get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
+            get_task_list,get_session_tasks,get_task_detail,interrupt_task,get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])
         .on_window_event(|window,event| {
             if let WindowEvent::CloseRequested{api,..}=event {
