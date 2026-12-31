@@ -189,8 +189,8 @@ pub fn run() {
             tauri::async_runtime::spawn(gateway.clone().run());
             let open=tauri::menu::MenuItem::with_id(app,"open","Open Settings",true,None::<&str>)?;
             let exit=tauri::menu::MenuItem::with_id(app,"quit","Quit EMA",true,None::<&str>)?;
-            let unread = tauri::menu::MenuItem::with_id(app,"unread","EMA · 0 unread",false,None::<&str>)?;
-            let menu=tauri::menu::Menu::with_items(app,&[&open,&unread,&exit])?;
+            let running = tauri::menu::MenuItem::with_id(app,"running","EMA · 0 running tasks",false,None::<&str>)?;
+            let menu=tauri::menu::Menu::with_items(app,&[&open,&running,&exit])?;
             let tray=tauri::tray::TrayIconBuilder::new()
                 .icon(tauri::include_image!("icons/tray/32x32.png"))
                 .icon_as_template(cfg!(target_os="macos"))
@@ -207,33 +207,52 @@ pub fn run() {
                         _ => {}
                     }
                 }).build(app)?;
-            // Backend-owned: runs with the window hidden, without a frontend timer.
+            // Mail history still receives unread-count events; it is independent of the tray task count.
             let handle = app.handle().clone();
+            let mail_gateway = gateway.clone();
             tauri::async_runtime::spawn(async move {
                 loop {
-                    match gateway.database.unread_count() {
+                    match mail_gateway.database.unread_count() {
+                        Ok(count) => { let _ = handle.emit("ema-mail-changed", count); }
+                        Err(error) => tracing::warn!("unread count failed: {error:#}"),
+                    }
+                    mail_gateway.database.mail_changed().await;
+                }
+            });
+            // Backend-owned: refresh active jobs even when hidden or no email has changed.
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut previous = None;
+                loop {
+                    interval.tick().await;
+                    match gateway.database.running_task_count() {
                         Ok(count) => {
                             let zh = gateway.settings().language != "en";
-                            let tooltip = if zh { format!("EMA · {count} 封本机未读") }
-                                else { format!("EMA · {count} unread on this device") };
-                            if let Err(error) = unread.set_text(&tooltip) {
-                                tracing::warn!("tray unread menu update failed: {error}");
+                            if previous == Some((count, zh)) { continue; }
+                            let mut updated = true;
+                            let tooltip = if zh { format!("EMA · {count} 个任务运行中") }
+                                else { format!("EMA · {count} running tasks") };
+                            if let Err(error) = running.set_text(&tooltip) {
+                                tracing::warn!("tray running task menu update failed: {error}");
+                                updated = false;
                             }
                             #[cfg(not(target_os="linux"))]
                             if let Err(error) = tray.set_tooltip(Some(&tooltip)) {
                                 tracing::warn!("tray tooltip update failed: {error}");
+                                updated = false;
                             }
                             #[cfg(any(target_os="macos", target_os="linux"))]
                             if let Err(error) = tray.set_title(Some(if count == 0 { String::new() } else { count.to_string() })) {
                                 tracing::warn!("tray title update failed: {error}");
+                                updated = false;
                             }
                             // Windows uses tooltip; Linux title depends on the panel,
                             // so the menu count remains available on every platform.
-                            let _ = handle.emit("ema-mail-changed", count);
+                            if updated { previous = Some((count, zh)); }
                         }
-                        Err(error) => tracing::warn!("unread count failed: {error:#}"),
+                        Err(error) => tracing::warn!("running task count failed: {error:#}"),
                     }
-                    gateway.database.mail_changed().await;
                 }
             });
             Ok(())
