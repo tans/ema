@@ -600,6 +600,10 @@ impl Database {
     pub fn unread_count(&self) -> Result<i64> {
         Ok(self.lock()?.query_row("SELECT COUNT(*) FROM ema_unread", [], |r| r.get(0))?)
     }
+    /// Number of tasks actually running on this installation, not queued jobs or unread mail.
+    pub fn running_task_count(&self) -> Result<i64> {
+        Ok(self.lock()?.query_row("SELECT COUNT(*) FROM jobs WHERE state='running'", [], |r| r.get(0))?)
+    }
     pub fn mark_mail_read(&self, id: &str) -> Result<()> {
         // Match opaque history IDs in SQL rather than parsing mailbox names containing colons.
         let mut c = self.lock()?;
@@ -1215,6 +1219,32 @@ mod concurrency_tests {
             c.execute("INSERT INTO outbox(id,message_id,recipient,subject,in_reply_to,refs,body,state) VALUES(?1,?1,'tester@example.com','ack','','','','queued')",[id]).unwrap();
         }
         c.execute("INSERT INTO jobs(id,session_id,prompt,state,ack_outbox_id,task_mailbox,task_owner,task_subject) VALUES(?1,?2,'fixture','queued',?3,'test@example.com','tester@example.com','fixture')",params![job,session,ack_id]).unwrap();
+    }
+
+    #[test]
+    fn running_task_count_tracks_only_running_jobs() {
+        let dir=std::env::temp_dir().join(format!("ema-tray-running-count-{}",Uuid::new_v4()));
+        let db=Database::open(&dir.join("ema.db")).unwrap();
+        fixture(&db,"s1","codex","j1",true);
+        fixture(&db,"s2","pi","j2",true);
+        fixture(&db,"s3","pi","j3",true);
+        assert_eq!(db.running_task_count().unwrap(),0);
+        {
+            let c=db.lock().unwrap();
+            c.execute("UPDATE jobs SET state='awaiting_directory' WHERE id='j3'",[]).unwrap();
+        }
+        let limits=BTreeMap::new();
+        assert!(db.claim_with_limits(&limits).unwrap().is_some());
+        assert_eq!(db.running_task_count().unwrap(),1);
+        assert!(db.claim_with_limits(&limits).unwrap().is_some());
+        assert_eq!(db.running_task_count().unwrap(),2);
+        assert!(db.claim_with_limits(&limits).unwrap().is_none());
+        db.finish("j1",true,"ok").unwrap();
+        assert_eq!(db.running_task_count().unwrap(),1);
+        db.finish("j2",false,"failed").unwrap();
+        assert_eq!(db.running_task_count().unwrap(),0);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
