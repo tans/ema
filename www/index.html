@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="一台主机，一个邮箱，你的个人 Agent。用邮件交代任务、收结果、继续会话。">
+  <meta name="description" content="给你的 Agent 一个邮箱。发邮件，执行任务，收到回信。">
   <meta name="theme-color" content="#ffffff">
-  <title>EMA — 用邮件和你的 Agent 协作</title>
+  <title>EMA — 给你的 Agent 一个邮箱</title>
   <link rel="icon" type="image/svg+xml" href="./assets/ema.svg">
   <link rel="stylesheet" href="./style.css?v=5">
   <script defer src="./site.js?v=4"></script>
@@ -25,12 +25,11 @@
 
   <main class="wrap" id="main">
     <section class="hero" aria-labelledby="headline">
-      <h1 id="headline">一台主机，一个邮箱。</h1>
-      <p class="lead">给你电脑上的 Agent 发邮件，收任务结果。</p>
+      <h1 id="headline">给你的 Agent 一个邮箱。</h1>
+      <p class="lead">发邮件，执行任务，收到回信。</p>
 
       <figure class="flow">
         <div role="img" aria-label="ChatGPT Dot、普通邮件或其他调度 Agent 发邮件给 EMA，由 Pi、Codex 或 Claude Code 执行。结果沿原路以邮件回复指令方。">
-          <p class="flow-label">指令方</p>
           <div class="flow-row">
             <strong>ChatGPT Dot</strong>
             <strong>普通邮件</strong>
@@ -78,7 +77,7 @@
             <strong><img src="./assets/codex.svg" alt="" width="20" height="20">Codex</strong>
             <strong><img src="./assets/claude.svg" alt="" width="20" height="20">Claude Code</strong>
           </div>
-          <p class="flow-label">本机执行 Agent</p>
+          <p class="flow-label">本机 Agent</p>
         </div>
         <figcaption class="flow-caption">
           <span class="flow-send">发送邮件</span><span class="flow-reply">原路回复</span>
@@ -147,19 +146,18 @@
     </section>
 
     <section id="devices" aria-labelledby="devices-title">
-      <h2 id="devices-title">多设备组网</h2>
-      <p>按设备邮箱派任务，完成后回信给 Dot。无需中心控制服务器。</p>
+      <h2 id="devices-title">一台主机，一个邮箱。</h2>
       <figure class="device-map">
-        <div class="device-dispatcher"><strong>ChatGPT Dot</strong><small>邮件调度者</small></div>
+        <div class="device-dispatcher"><strong>ChatGPT Dot</strong></div>
         <svg class="device-branches" viewBox="0 0 600 60" preserveAspectRatio="none" aria-hidden="true">
           <path d="M300 0V60 M100 60V30Q100 20 110 20H490Q500 20 500 30V60"/>
           <path class="device-send" d="m94 44 6 6 6-6 m188 0 6 6 6-6 m188 0 6 6 6-6"/>
           <path class="device-reply" d="m94 38 6-6 6 6 m188 0 6-6 6 6 m188 0 6-6 6 6"/>
         </svg>
         <ul class="device-targets" aria-label="设备与各自的示例邮箱">
-          <li><code>mac@<wbr>example.com</code><strong>Mac</strong><small>EMA · 本机 Agent</small></li>
-          <li><code>win@<wbr>example.com</code><strong>Windows</strong><small>EMA · 本机 Agent</small></li>
-          <li><code>linux@<wbr>example.com</code><strong>Linux</strong><small>EMA · 本机 Agent</small></li>
+          <li><code>mac@<wbr>example.com</code><strong>Mac</strong><small>EMA</small></li>
+          <li><code>win@<wbr>example.com</code><strong>Windows</strong><small>EMA</small></li>
+          <li><code>linux@<wbr>example.com</code><strong>Linux</strong><small>EMA</small></li>
         </ul>
         <figcaption class="device-key"><span class="device-send">↓ 发送任务</span><span class="device-reply">↑ 邮件回信</span></figcaption>
       </figure>
@@ -173,7 +171,7 @@
         <li><img src="./assets/claude.svg" alt="" width="20" height="20"><strong>Claude Code</strong><code>cc …</code></li>
         <li><img src="./assets/opencode.svg" alt="" width="20" height="20"><strong>OpenCode</strong><code>opencode …</code></li>
       </ul>
-      <p>也支持 Gemini CLI、OMP、Hermes 等。EMA 沿用本机 Agent 的账号、模型和权限。可在本机工作台查看任务，回复邮件可继续原会话。</p>
+      <p>也支持 Gemini CLI、OMP、Hermes 等。沿用本机 Agent 的账号、模型和权限。</p>
       <div class="links">
         <a href="https://github.com/tans/ema#支持的-agent">完整 Agent 清单 ↗</a>
         <a href="https://github.com/tans/ema/blob/main/docs/MAIL_FORMAT.md">邮件格式 ↗</a>
