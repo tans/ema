@@ -81,6 +81,7 @@ pub struct Settings {
     pub workspace_write: bool,
     pub poll_seconds: u64,
     pub progress_minutes: Vec<u64>,
+    /// Legacy compatibility field; receiving is automatic once mail is configured.
     pub enabled: bool,
     pub onboarding_completed: bool,
     /// Empty recipient means device reporting is disabled. Never expands the allowlist.
@@ -93,7 +94,7 @@ impl Default for Settings {
             language: "zh-CN".into(), mail: MailSettings::default(), router: RouterSettings::default(),
             allowlist: Vec::new(), task_query_admins: Vec::new(), agent_routes: default_routes(), agent_concurrency: Default::default(), projects: Vec::new(), codex_command: "codex".into(),
             workspace_write: false, poll_seconds: 30, progress_minutes: vec![5, 20, 60],
-            enabled: false, onboarding_completed: false,
+            enabled: true, onboarding_completed: false,
             presence_recipient: String::new(), device_name: String::new(),
         }
     }
@@ -114,6 +115,7 @@ impl Settings {
             && !settings.mail.address.trim().is_empty() && !settings.allowlist.is_empty() {
             settings.onboarding_completed = true;
         }
+        settings.enabled = true;
         Ok(settings)
     }
     pub fn validate(&self) -> Result<()> {
@@ -167,20 +169,27 @@ impl Settings {
             if !aliases.insert(&p.alias) { bail!("duplicate project alias"); }
             // Retain legacy aliases even if their directories moved; resolve at execution time.
         }
-        if self.enabled {
-            if self.mail.address.trim().is_empty() || self.mail.imap_host.trim().is_empty()
-                || self.mail.smtp_host.trim().is_empty() || self.mail.username.trim().is_empty() {
-                bail!("configure mail account before enabling gateway");
-            }
-            if self.allowlist.is_empty() { bail!("at least one approved sender is required"); }
-        }
+        Ok(())
+    }
+    /// Incomplete settings can be saved; background mail waits until all fields exist.
+    pub fn mail_configured(&self) -> bool {
+        [&self.mail.address, &self.mail.username, &self.mail.imap_host, &self.mail.smtp_host]
+            .iter().all(|value| !value.trim().is_empty())
+            && self.mail.imap_port != 0 && self.mail.smtp_port != 0
+    }
+    /// Connection tests require a complete mailbox, but never an approved sender.
+    pub fn validate_mail(&self) -> Result<()> {
+        self.validate()?;
+        if !self.mail_configured() { bail!("Configure mailbox address, login, IMAP and SMTP hosts and ports first"); }
         Ok(())
     }
     pub fn write(&self, dir: &Path) -> Result<()> {
         self.validate()?;
         fs::create_dir_all(dir)?;
         let tmp = dir.join("config.json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut settings = self.clone();
+        settings.enabled = true;
+        fs::write(&tmp, serde_json::to_vec_pretty(&settings)?)?;
         fs::rename(tmp, dir.join("config.json"))?;
         Ok(())
     }

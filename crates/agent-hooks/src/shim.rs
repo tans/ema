@@ -24,7 +24,7 @@ case "$LAST" in ''|*[!0-9]*) exit 0 ;; esac
 [ "$((NOW-LAST))" -ge 0 ] && [ "$((NOW-LAST))" -le 20 ] || exit 0
 TMP="$(mktemp "$SPOOL/$1.XXXXXXXX")" || exit 0
 chmod 600 "$TMP" 2>/dev/null
-if [ "$1" = codex ]; then printf '%s' "$2" | head -c 65536 > "$TMP"
+if [ "$1" = codex ] && [ "$#" -ge 2 ]; then printf '%s' "$2" | head -c 65536 > "$TMP"
 else head -c 65536 > "$TMP"; fi
 if [ -s "$TMP" ]; then mv "$TMP" "$TMP.ready" 2>/dev/null || rm -f "$TMP"
 else rm -f "$TMP"; fi

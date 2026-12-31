@@ -1,6 +1,7 @@
 import { notify } from "./Toast";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft } from "react-feather";
 import "daisyui/theme/light.css";
 import "daisyui/components/button.css";
@@ -89,7 +90,7 @@ type MailRecord = {
   id: string; message_id: string; direction: "in" | "out";
   sender: string; mailbox: string; recipient: string; cc: string; references: string;
   original_date: string; subject: string; body: string;
-  kind: string; status: string; detail: string; archive_note: string;
+  kind: string; status: string; detail: string; archive_note: string; unread: boolean;
   created_at: number | null; sent_at: number | null; attempts: number | null;
 };
 
@@ -97,7 +98,7 @@ const copy = {
   "zh-CN": {
     title: "邮件", back: "返回列表", metadata: "邮件信息", description: "查看 EMA 轮询到的新邮件和发出的邮件。记录保存在本机。",
     search: "搜索主题、正文、邮箱或邮件 ID", refresh: "刷新", loading: "正在加载邮件记录…",
-    empty: "还没有邮件记录", noMatches: "没有找到匹配的邮件", filteredEmpty: "当前过滤条件下没有邮件", filterHint: "打开工具栏的过滤按钮可调整显示的邮件类型。", emptyHelp: "启用收信后，新轮询到的邮件会保存在这里。",
+    empty: "还没有邮件记录", noMatches: "没有找到匹配的邮件", filteredEmpty: "当前过滤条件下没有邮件", filterHint: "打开工具栏的过滤按钮可调整显示的邮件类型。", emptyHelp: "配置邮箱后，新收到的邮件会自动保存在这里。",
     select: "选择一封邮件查看详情", in: "收件", out: "发件", reply: "回复", from: "发件人", to: "收件人", mailbox: "收件邮箱", cc: "抄送", references: "关联邮件 ID", originalDate: "邮件日期",
     recorded: "记录时间", sentAt: "SMTP 接受时间", attempts: "发送尝试", messageId: "邮件 ID",
     content: "邮件正文", lastError: "最近一次发送错误", noBody: "没有可显示的正文", unknown: "未知", noSubject: "（无主题）",
@@ -117,7 +118,7 @@ const copy = {
   en: {
     title: "Mail", back: "Back to list", metadata: "Message information", description: "Review new mail polled and sent by EMA. Records stay on this device.",
     search: "Search subject, body, address or message ID", refresh: "Refresh", loading: "Loading mail history…",
-    empty: "No mail records yet", noMatches: "No matching mail", filteredEmpty: "No mail under the current filters", filterHint: "Use the filter button in the toolbar to adjust which mail types are shown.", emptyHelp: "Newly polled mail appears here after receiving is enabled.",
+    empty: "No mail records yet", noMatches: "No matching mail", filteredEmpty: "No mail under the current filters", filterHint: "Use the filter button in the toolbar to adjust which mail types are shown.", emptyHelp: "New mail appears here automatically once your mailbox is configured.",
     select: "Select a message to see its details", in: "Received", out: "Sent", reply: "Reply", from: "From", to: "To", mailbox: "Mailbox", cc: "Cc", references: "Related message IDs", originalDate: "Message date",
     recorded: "Recorded", sentAt: "Accepted by SMTP", attempts: "Send attempts", messageId: "Message ID",
     content: "Message body", lastError: "Most recent send error", noBody: "No body available", unknown: "Unknown", noSubject: "(No subject)",
@@ -136,6 +137,22 @@ const copy = {
   }
 };
 
+export function mailSubjectDisplay(subject: string, kind: string) {
+  let title = subject.trim();
+  const tags: string[] = [];
+  // Only consecutive leading metadata tokens belong to the list's second line.
+  while (title.startsWith("[")) {
+    const match = /^\[([^\[\]\r\n]+)\]\s*/.exec(title);
+    if (!match || !match[1].trim()) break;
+    tags.push(match[1].trim());
+    title = title.slice(match[0].length);
+  }
+  const labels = [kind, copy.en.kinds[kind as keyof typeof copy.en.kinds],
+    copy["zh-CN"].kinds[kind as keyof typeof copy.en.kinds]];
+  const showKind = !tags.some(tag => labels.some(label => label?.toLowerCase() === tag.toLowerCase()));
+  return { title, tags, showKind };
+}
+
 export default function MailHistory({ language, search, version, hiddenKinds = {} }:
   { language: "zh-CN" | "en"; search: string; version: number; hiddenKinds?: Record<string, boolean> }) {
   const t = copy[language];
@@ -146,32 +163,83 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
-  useEffect(() => { setPage(0); }, [search]);
-
+  const [mailVersion, setMailVersion] = useState(0);
+  const [unreadCount, setUnreadCount] = useState(0);
   useEffect(() => {
     let current = true;
+    let received = false;
+    const subscription = listen<number>("ema-mail-changed", event => {
+      if (!current) return;
+      received = true;
+      setUnreadCount(event.payload);
+      setMailVersion(value => value + 1);
+    });
+    void subscription.then(() => invoke<number>("get_unread_count")).then(count => {
+      if (current && !received) setUnreadCount(count);
+    }).catch(console.error);
+    return () => { current = false; void subscription.then(unlisten => unlisten()); };
+  }, []);
+
+  const hiddenKindsKey = JSON.stringify(Object.keys(hiddenKinds).filter(kind => hiddenKinds[kind]).sort());
+  useEffect(() => { setPage(0); }, [search, hiddenKindsKey]);
+
+  const lastRequest = useRef("");
+  useEffect(() => {
+    let current = true;
+    const request = JSON.stringify([search, page, version, replyVersion, hiddenKindsKey]);
+    const interactive = lastRequest.current !== request;
+    lastRequest.current = request;
     setLoading(true);
     const timer = window.setTimeout(() => {
-      invoke<MailRecord[]>("get_mail_history", { search, offset: page * 50 })
+      invoke<MailRecord[]>("get_mail_history", { search, offset: page * 50, hiddenKinds: JSON.parse(hiddenKindsKey) })
         .then(items => {
           if (!current) return;
           setRows(items);
           setSelected(previous => items.slice(0, 50).some(item => item.id === previous) ? previous : null);
           setError("");
         })
-        .catch(err => { if (current) { setError(String(err)); notify(`${t.failed} ${String(err)}`, "error"); } })
+        .catch(err => {
+          if (!current) return;
+          if (interactive) { setError(String(err)); notify(`${t.failed} ${String(err)}`, "error"); }
+          else console.error("Background mail refresh failed", err);
+        })
         .finally(() => { if (current) setLoading(false); });
     }, 200);
     return () => { current = false; window.clearTimeout(timer); };
-  }, [search, page, version, replyVersion]);
+  }, [search, page, version, replyVersion, mailVersion, hiddenKindsKey]);
 
     const note = (key: string) => t.notes[key as keyof typeof t.notes] ?? "";
   const filteredRows = rows.filter(mail => !hiddenKinds[mail.kind]);
   const displayBody = (body: string) => body.replace(/^EMA-Message:[^\r\n]*(?:\r?\n)+\s*/i, "").replace(/\r?\n\r?\n------\r?\nEMA-Message: v=1;[^\r\n]*\s*$/, "");
-  const selectedMail = filteredRows.slice(0, 50).find(item => item.id === selected);
+  const selectedMail = !error ? filteredRows.slice(0, 50).find(item => item.id === selected) : undefined;
   const selectedBody = selectedMail
     ? htmlToMarkdown(displayBody(selectedMail.body))
     : "";
+  // A committed detail render is the only read trigger. Refreshing a selected
+  // queued message into a sent one must not silently consume its new unread state.
+  useEffect(() => {
+    if (!selectedMail?.unread) return;
+    const id = selectedMail.id;
+    let frame = 0;
+    let marked = false;
+    const afterDisplay = () => {
+      if (document.visibilityState !== "visible" || marked) return;
+      window.cancelAnimationFrame(frame);
+      // Allow a paint between commit and persistence; cancel if the detail closes.
+      frame = window.requestAnimationFrame(() => {
+        frame = window.requestAnimationFrame(() => {
+          if (document.visibilityState !== "visible" || marked) return;
+          marked = true;
+          void invoke("mark_mail_read", { id }).then(() => {
+            setRows(items => items.map(item => item.id === id ? { ...item, unread: false } : item));
+          }).catch(err => notify(`${language === "zh-CN" ? "标为已读失败" : "Could not mark as read"}: ${err}`, "error"));
+        });
+      });
+    };
+    afterDisplay();
+    document.addEventListener("visibilitychange", afterDisplay);
+    return () => { window.cancelAnimationFrame(frame); document.removeEventListener("visibilitychange", afterDisplay); };
+  }, [selectedMail?.id]);
   const date = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language) : t.unknown;
   const shortDate = (value: number | null) => value ? new Date(value * 1000).toLocaleString(language, {
     month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false
@@ -185,18 +253,38 @@ export default function MailHistory({ language, search, version, hiddenKinds = {
     return <span className={`badge badge-sm mail-kind mail-kind-${tone}`} title={mail.kind || t.legacyKind}>{label}</span>;
   };
   return <section className="history-page" aria-label={t.title}>
+    <p className="history-unread-summary" title={language === "zh-CN"
+      ? "EMA 本机未读，与邮箱已读状态独立。新任务、继续任务、拒绝记录，以及发送成功的回执、进度、结果、错误和 Hook；不含回环、无关、测试、本地指令。总数不受搜索、分页和类型过滤影响。"
+      : "EMA local unread is independent of IMAP Seen. Includes new/resumed/rejected tasks and SMTP-accepted acknowledgments, progress, results, errors and hooks; excludes echoes, unrelated mail, tests and local instructions. Search, paging and type filters do not affect the total."}>
+      {language === "zh-CN" ? `本机未读 ${unreadCount} · 所有类型与页面` : `${unreadCount} unread on this device · all types and pages`}
+    </p>
     {loading && rows.length === 0 && <p className="history-message" role="status">{t.loading}</p>}
     {!loading && !error && filteredRows.length === 0 && <div className="history-message"><strong>{rows.length > 0 ? t.filteredEmpty : (search ? t.noMatches : t.empty)}</strong>
       {rows.length > 0 ? <p>{t.filterHint}</p> : (!search && <p>{t.emptyHelp}</p>)}</div>}
     {!error && filteredRows.length > 0 && <>
       <div className={"history-layout " + (selectedMail ? "reading" : "")}>
         <div className="history-list" aria-label={t.title}>
-          {filteredRows.slice(0, 50).map(mail => <button type="button" key={mail.id}
-            className={"history-row " + (mail.id === selected ? "selected" : "")}
-            aria-pressed={mail.id === selected} onClick={() => setSelected(mail.id)}>
-            <span className="history-row-top"><strong>{mail.subject || t.noSubject}</strong>{badge(mail)}<time title={date(mail.created_at)}>{shortDate(mail.created_at)}</time></span>
-            <span className="history-row-bottom"><span className="history-address">{mail.sender || t.unknown}</span></span>
-          </button>)}
+          {filteredRows.slice(0, 50).map(mail => {
+            const subject = mailSubjectDisplay(mail.subject, mail.kind);
+            return <button type="button" key={mail.id}
+              className={"history-row " + (mail.id === selected ? "selected " : "") + (mail.unread ? "unread" : "")}
+              aria-label={mail.unread ? `${language === "zh-CN" ? "未读" : "Unread"}: ${mail.subject || t.noSubject}` : undefined}
+              title={mail.subject || t.noSubject}
+              aria-pressed={mail.id === selected} onClick={() => setSelected(mail.id)}>
+              <span className="history-row-top"><strong>{subject.title || t.noSubject}</strong></span>
+              <span className="history-row-bottom">
+                <span className="history-row-metadata">
+                  {subject.tags.length > 0 && <span className="history-subject-tags">
+                    {subject.tags.map((tag, index) => <span key={index} title={tag}
+                      className="badge badge-sm mail-kind mail-kind-neutral history-subject-tag">{tag}</span>)}
+                  </span>}
+                  {subject.showKind && badge(mail)}
+                  <span className="history-address" title={mail.sender || t.unknown}>{mail.sender || t.unknown}</span>
+                </span>
+                <time title={date(mail.created_at)}>{shortDate(mail.created_at)}</time>
+              </span>
+            </button>;
+          })}
         </div>
         {selectedMail && <article className="history-detail" aria-live="polite">
             <button type="button" className="btn btn-ghost detail-back" onClick={() => setSelected(null)}><ArrowLeft size={16}/>{t.back}</button>

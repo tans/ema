@@ -64,6 +64,7 @@ pub struct MailRecord {
     pub sent_at: Option<i64>,
     pub attempts: Option<i64>,
     pub kind: String,
+    pub unread: bool,
 }
 #[derive(Debug, Serialize)]
 pub struct Stats {
@@ -146,8 +147,10 @@ pub fn interrupt_reason(language:&str)->&'static str{
     text(language,"用户已发出中断指令。已执行的操作不会自动撤销；独立启动的进程可能仍在运行。",
         "Task interrupt requested by user. Prior actions are not rolled back; detached processes may still be running.")
 }
-pub struct Database(pub Mutex<Connection>);
+pub struct Database(pub Mutex<Connection>, tokio::sync::Notify);
 impl Database {
+    pub fn notify_mail_changed(&self) { self.1.notify_one(); }
+    pub async fn mail_changed(&self) { self.1.notified().await; }
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
         let mut c = Connection::open(path)?;
@@ -325,7 +328,31 @@ impl Database {
         // A historical or unsent progress report is not a current observation after restart.
         tx.execute("UPDATE outbox SET state='cancelled' WHERE kind='progress' AND state='queued'", [])?;
         tx.commit()?;
-        Ok(Self(Mutex::new(c)))
+        // Atomic migration: existing rows start read; future inserts default unread.
+        // This flag belongs only to EMA and never changes IMAP Seen.
+        c.execute_batch("BEGIN IMMEDIATE")?;
+        for table in ["mail_inbox", "outbox"] {
+            let columns = c.prepare(&format!("PRAGMA table_info({table})"))?
+                .query_map([], |r| r.get::<_, String>(1))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !columns.iter().any(|name| name == "ema_read") {
+                c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN ema_read INTEGER NOT NULL DEFAULT 0;
+                    UPDATE {table} SET ema_read=1;"))?;
+            }
+        }
+        // The list indicator and total use this same view. Echoes never participate.
+        // Repeated IMAP copies of a Message-ID contribute only one local unread item.
+        c.execute_batch("CREATE INDEX IF NOT EXISTS mail_inbox_message_id ON mail_inbox(message_id);
+            CREATE VIEW IF NOT EXISTS ema_unread AS
+            SELECT 'in:'||i.mailbox||':'||i.uid_validity||':'||i.uid AS id FROM mail_inbox i
+            WHERE i.ema_read=0 AND i.kind IN ('new_task','resume_task','invalid')
+              AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.message_id=i.message_id)
+              AND NOT EXISTS (SELECT 1 FROM mail_inbox p WHERE p.message_id=i.message_id AND p.rowid<i.rowid)
+            UNION ALL
+            SELECT 'out:'||id FROM outbox WHERE ema_read=0 AND state='sent'
+              AND kind IN ('new_task_ack','resume_ack','progress','result','error','hook');
+            COMMIT;")?;
+        Ok(Self(Mutex::new(c), tokio::sync::Notify::new()))
     }
     fn backup_before_session_numbers(tx: &rusqlite::Transaction<'_>, path: &Path) -> Result<()> {
         let has_jobs: bool = tx.query_row(
@@ -425,6 +452,7 @@ impl Database {
     pub fn set_inbound_kind(&self, message_id: &str, kind: &str) -> Result<()> {
         self.lock()?.execute("UPDATE mail_inbox SET kind=?2 WHERE message_id=?1",
             params![message_id, kind])?;
+        self.1.notify_one();
         Ok(())
     }
     pub fn is_outbound(&self, mid: &str) -> Result<bool> {
@@ -566,6 +594,21 @@ impl Database {
         let detail = if detail.is_empty() { reason } else { detail };
         self.lock()?.execute("UPDATE mail_inbox SET status=?4,detail=?5,kind=COALESCE(?6,kind) WHERE mailbox=?1 AND uid_validity=?2 AND uid=?3 AND status IN ('processing','retry')",
             params![mailbox,validity,uid,status,detail,kind])?;
+        self.1.notify_one();
+        Ok(())
+    }
+    pub fn unread_count(&self) -> Result<i64> {
+        Ok(self.lock()?.query_row("SELECT COUNT(*) FROM ema_unread", [], |r| r.get(0))?)
+    }
+    pub fn mark_mail_read(&self, id: &str) -> Result<()> {
+        // Match opaque history IDs in SQL rather than parsing mailbox names containing colons.
+        let mut c = self.lock()?;
+        let tx = c.transaction()?;
+        tx.execute("UPDATE mail_inbox SET ema_read=1 WHERE message_id IN
+            (SELECT message_id FROM mail_inbox WHERE 'in:'||mailbox||':'||uid_validity||':'||uid=?1)", [id])?;
+        tx.execute("UPDATE outbox SET ema_read=1 WHERE 'out:'||id=?1", [id])?;
+        tx.commit()?;
+        self.1.notify_one();
         Ok(())
     }
     /// Local task workspace: use job identity, not subject or email threads.
@@ -677,14 +720,17 @@ impl Database {
         Ok(Some(TaskDetail{task,instruction,result,reply_record_id,mail,related}))
     }
     pub fn mail_history(&self, search: &str, offset: i64) -> Result<Vec<MailRecord>> {
-        self.mail_records(search, offset, "")
+        self.mail_history_filtered(search, offset, &[])
+    }
+    pub fn mail_history_filtered(&self, search: &str, offset: i64, hidden_kinds: &[String]) -> Result<Vec<MailRecord>> {
+        self.mail_records(search, offset, "", hidden_kinds)
     }
     pub fn mail_record(&self, id: &str) -> Result<Option<MailRecord>> {
-        Ok(self.mail_records("", 0, id)?.into_iter().next())
+        Ok(self.mail_records("", 0, id, &[])?.into_iter().next())
     }
-    fn mail_records(&self, search: &str, offset: i64, id: &str) -> Result<Vec<MailRecord>> {
+    fn mail_records(&self, search: &str, offset: i64, id: &str, hidden_kinds: &[String]) -> Result<Vec<MailRecord>> {
         let c = self.lock()?;
-        let mut stmt = c.prepare("SELECT id,message_id,direction,sender,mailbox,recipient,cc,refs,original_date,subject,body,status,detail,archive_note,created_at,sent_at,attempts,kind FROM (
+        let mut stmt = c.prepare("SELECT id,message_id,direction,sender,mailbox,recipient,cc,refs,original_date,subject,body,status,detail,archive_note,created_at,sent_at,attempts,kind,EXISTS(SELECT 1 FROM ema_unread u WHERE u.id=history.id) FROM (
             SELECT 'in:'||mailbox||':'||uid_validity||':'||uid AS id,message_id,'in' AS direction,
               sender,mailbox,recipient,cc,refs,original_date,subject,body,status,detail,archive_note,created_at,NULL AS sent_at,0 AS attempts,kind
               FROM mail_inbox
@@ -698,13 +744,14 @@ impl Database {
               FROM messages m JOIN sessions s ON m.session_id=s.id
               WHERE m.direction='in' AND NOT EXISTS (SELECT 1 FROM mail_inbox i WHERE i.message_id=m.message_id)
                 AND NOT EXISTS (SELECT 1 FROM local_replies l WHERE l.message_id=m.message_id)
-            ) WHERE (?3='' OR id=?3) AND (?1='' OR instr(lower(message_id||' '||sender||' '||mailbox||' '||recipient||' '||cc||' '||refs||' '||subject||' '||body),lower(?1))>0)
+            ) AS history WHERE (?3='' OR id=?3) AND (?1='' OR instr(lower(message_id||' '||sender||' '||mailbox||' '||recipient||' '||cc||' '||refs||' '||subject||' '||body),lower(?1))>0)
+            AND NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE value=history.kind)
             ORDER BY created_at IS NULL,created_at DESC,id DESC LIMIT 51 OFFSET ?2")?;
-        let rows=stmt.query_map(params![search.trim(),offset.max(0),id],|r|Ok(MailRecord {
+        let rows=stmt.query_map(params![search.trim(),offset.max(0),id,serde_json::to_string(hidden_kinds)?],|r|Ok(MailRecord {
             id:r.get(0)?,message_id:r.get(1)?,direction:r.get(2)?,sender:r.get(3)?,mailbox:r.get(4)?,
             recipient:r.get(5)?,cc:r.get(6)?,references:r.get(7)?,original_date:r.get(8)?,
             subject:r.get(9)?,body:r.get(10)?,status:r.get(11)?,detail:r.get(12)?,archive_note:r.get(13)?,
-            created_at:r.get(14)?,sent_at:r.get(15)?,attempts:r.get(16)?,kind:r.get(17)?,
+            created_at:r.get(14)?,sent_at:r.get(15)?,attempts:r.get(16)?,kind:r.get(17)?,unread:r.get(18)?,
         }))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -1135,6 +1182,7 @@ impl Database {
         tx.execute("INSERT INTO outbox_attempts(outbox_id,attempted_at,state,error) VALUES(?1,strftime('%s','now'),?2,?3)",
             params![id,if error.is_none() {"sent"} else {"failed"},error.unwrap_or("")])?;
         tx.commit()?;
+        self.1.notify_one();
         Ok(())
     }
     pub fn stats(&self)->Result<Stats> {

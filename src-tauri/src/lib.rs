@@ -16,7 +16,7 @@ fn release_app_update(gate: tauri::State<'_, UpdateGate>) -> Result<(), String> 
     gate.0.lock().map_err(|e| e.to_string())?.take();
     Ok(())
 }
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use ema_core::{config::{Settings,save_secret,secret}, mail, Gateway};
 use serde::Serialize;
 
@@ -79,8 +79,16 @@ fn interrupt_task(state:tauri::State<'_,Arc<Gateway>>,task_id:String)->Result<St
     }
 }
 #[tauri::command]
-fn get_mail_history(state: tauri::State<'_, Arc<Gateway>>, search: String, offset: i64) -> Result<Vec<ema_core::db::MailRecord>, String> {
-    state.database.mail_history(&search, offset).map_err(|e| e.to_string())
+fn get_mail_history(state: tauri::State<'_, Arc<Gateway>>, search: String, offset: i64, hidden_kinds: Option<Vec<String>>) -> Result<Vec<ema_core::db::MailRecord>, String> {
+    state.database.mail_history_filtered(&search, offset, &hidden_kinds.unwrap_or_default()).map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn get_unread_count(state: tauri::State<'_, Arc<Gateway>>) -> Result<i64, String> {
+    state.database.unread_count().map_err(|e| e.to_string())
+}
+#[tauri::command]
+fn mark_mail_read(state: tauri::State<'_, Arc<Gateway>>, id: String) -> Result<(), String> {
+    state.database.mark_mail_read(&id).map_err(|e| e.to_string())
 }
 #[tauri::command]
 async fn receive_mail_now(state: tauri::State<'_, Arc<Gateway>>) -> Result<(), String> {
@@ -114,19 +122,13 @@ fn detect_agents(state: tauri::State<'_, Arc<Gateway>>) -> Vec<DetectedAgent> {
 #[tauri::command]
 async fn check_mail(state: tauri::State<'_, Arc<Gateway>>, settings: Settings, password: Option<String>) -> Result<(), String> {
     let _activity = state.begin_activity().map_err(|e| e.to_string())?;
-    // Testing a mailbox must not require enabling the Gateway or an allowlist.
-    let mut check = settings;
-    check.enabled = false;
-    check.validate().map_err(|e| e.to_string())?;
-    if check.mail.address.is_empty() || check.mail.username.is_empty()
-        || check.mail.imap_host.is_empty() {
-        return Err("Email address, login and IMAP host are required".into());
-    }
+    // Mailbox validation is independent of sender authorization and legacy pause state.
+    settings.validate_mail().map_err(|e| e.to_string())?;
     let pass = match password {
         Some(s) if !s.is_empty() => s,
         _ => secret("mail").map_err(|e| e.to_string())?,
     };
-    let mail_config = check.mail.clone();
+    let mail_config = settings.mail.clone();
     tauri::async_runtime::spawn_blocking(move || mail::check_connection(&mail_config, &pass))
         .await.map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -142,9 +144,7 @@ async fn send_test_mail(state: tauri::State<'_, Arc<Gateway>>, recipient: String
         return Err("Test recipient must be in the saved sender allowlist".into());
     }
     if cfg.mail.address.trim().is_empty() { return Err("Configure mailbox first".into()); }
-    let mut check = cfg.clone();
-    check.enabled = false;
-    check.validate().map_err(|e| e.to_string())?;
+    cfg.validate_mail().map_err(|e| e.to_string())?;
     let password = secret("mail").map_err(|e| e.to_string())?;
     let outgoing = state.database.queue_connection_test(&cfg.mail.address, &address, &cfg.language).map_err(|e|e.to_string())?;
     let id = outgoing.id.clone();
@@ -186,10 +186,11 @@ pub fn run() {
                     tracing::warn!("local CLI unavailable: {e}");
                 }
             });
-            tauri::async_runtime::spawn(gateway.run());
+            tauri::async_runtime::spawn(gateway.clone().run());
             let open=tauri::menu::MenuItem::with_id(app,"open","Open Settings",true,None::<&str>)?;
             let exit=tauri::menu::MenuItem::with_id(app,"quit","Quit EMA",true,None::<&str>)?;
-            let menu=tauri::menu::Menu::with_items(app,&[&open,&exit])?;
+            let unread = tauri::menu::MenuItem::with_id(app,"unread","EMA · 0 unread",false,None::<&str>)?;
+            let menu=tauri::menu::Menu::with_items(app,&[&open,&unread,&exit])?;
             let tray=tauri::tray::TrayIconBuilder::new()
                 .icon(tauri::include_image!("icons/tray/32x32.png"))
                 .icon_as_template(cfg!(target_os="macos"))
@@ -206,14 +207,42 @@ pub fn run() {
                         _ => {}
                     }
                 }).build(app)?;
-            // Retain tray for the lifetime of the Tauri app.
-            app.manage(tray);
+            // Backend-owned: runs with the window hidden, without a frontend timer.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match gateway.database.unread_count() {
+                        Ok(count) => {
+                            let zh = gateway.settings().language != "en";
+                            let tooltip = if zh { format!("EMA · {count} 封本机未读") }
+                                else { format!("EMA · {count} unread on this device") };
+                            if let Err(error) = unread.set_text(&tooltip) {
+                                tracing::warn!("tray unread menu update failed: {error}");
+                            }
+                            #[cfg(not(target_os="linux"))]
+                            if let Err(error) = tray.set_tooltip(Some(&tooltip)) {
+                                tracing::warn!("tray tooltip update failed: {error}");
+                            }
+                            #[cfg(any(target_os="macos", target_os="linux"))]
+                            if let Err(error) = tray.set_title(Some(if count == 0 { String::new() } else { count.to_string() })) {
+                                tracing::warn!("tray title update failed: {error}");
+                            }
+                            // Windows uses tooltip; Linux title depends on the panel,
+                            // so the menu count remains available on every platform.
+                            let _ = handle.emit("ema-mail-changed", count);
+                        }
+                        Err(error) => tracing::warn!("unread count failed: {error:#}"),
+                    }
+                    gateway.database.mail_changed().await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             prepare_app_update,release_app_update,
             get_device_id,get_settings,save_settings,set_secret,has_mail_secret,get_secret,get_stats,agent_status,detect_agents,check_mail,send_test_mail,
-            get_task_list,get_session_tasks,get_task_detail,interrupt_task,get_mail_history,receive_mail_now,get_mail_reply_context,reply_to_mail
+            get_task_list,get_session_tasks,get_task_detail,interrupt_task,
+            get_mail_history,get_unread_count,mark_mail_read,receive_mail_now,get_mail_reply_context,reply_to_mail
         ])
         .on_window_event(|window,event| {
             if let WindowEvent::CloseRequested{api,..}=event {

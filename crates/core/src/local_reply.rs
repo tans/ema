@@ -26,8 +26,7 @@ impl Gateway {
         if native.trim().is_empty() { return Ok(None); }
         let agent=if agent=="claude" {"cc".to_string()} else {agent};
         let cfg=self.settings();
-        let blocked=if !cfg.enabled {Some("paused")}
-            else if !cfg.is_allowed(&owner) {Some("owner_not_allowed")}
+        let blocked=if !cfg.is_allowed(&owner) {Some("owner_not_allowed")}
             else if !cli::supports_execution(&agent) {Some("unsupported")}
             else if agent!="alma" && cli::resolve(&agent,&cfg).is_none() {Some("not_installed")}
             else if agent!="alma" && !std::path::Path::new(&cwd).is_dir() {Some("directory_unavailable")}

@@ -161,7 +161,7 @@ fn drain(root: &Path, cfg: &Settings, db: &Database) -> Result<()> {
             let mut hash = Sha256::new();
             hash.update(agent.as_bytes());
             // Alma's stable thread/message identity survives usage/serialization changes.
-            if agent == "alma" {
+            if agent == "alma" || (agent == "codex" && !ev.session_id.is_empty() && !ev.event_id.is_empty()) {
                 hash.update(ev.session_id.as_bytes());
                 hash.update([0]);
                 hash.update(ev.event_id.as_bytes());
@@ -462,7 +462,7 @@ mod pi_codex_tests {
     }
 
     #[test]
-    fn codex_installs_notify_and_dedupes() {
+    fn codex_installs_and_dedupes_stop_with_legacy_notify() {
         let sandbox = Sandbox::new();
         let home = sandbox.0.join("home");
         let root = sandbox.0.join("root");
@@ -473,7 +473,7 @@ mod pi_codex_tests {
         agent_hooks::adapters::Codex.install(&home, &shim).unwrap();
         let toml = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(toml.contains("model = \"kept\""), "must preserve unrelated config");
-        assert!(toml.contains("notify"));
+        assert!(toml.contains("hooks.Stop") || toml.contains("notify"));
         assert!(toml.contains(shim.to_str().unwrap()));
         // A pre-existing non-EMA notify must not be overwritten.
         let home2 = sandbox.0.join("home2");
@@ -494,12 +494,24 @@ mod pi_codex_tests {
                 .output().unwrap();
             assert!(out.status.success());
         }
+        // Official lifecycle Stop is stdin JSON, possibly without a final newline.
+        // Its serialization differs from notify, but native session+turn identity is the same.
+        let stop = json!({"hook_event_name":"Stop", "session_id":"b5f6c1c2-1111-2222-3333-444455556666",
+            "turn_id":"12345", "cwd":"/tmp/codex/project", "transcript_path":null,
+            "last_assistant_message":"Rename complete and verified `cargo build` succeeds.",
+            "stop_hook_active":false, "model":"test", "permission_mode":"default"});
+        let mut child = Command::new(&shim).arg("codex").current_dir("/")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(stop.to_string().as_bytes()).unwrap();
+        assert!(child.wait().unwrap().success());
         drain(&root, &cfg, &db).unwrap();
         let pending = db.pending_outbox(false).unwrap();
-        assert_eq!(pending.len(), 1, "same turn-id and payload must dedup to one report");
+        assert_eq!(pending.len(), 1, "Stop and legacy notify of one native turn must dedup");
         assert_eq!(pending[0].subject, "[project][CODEX][Completed]");
         let s = db.stats().unwrap();
         assert_eq!(s.hook_reports, 1);
         assert_eq!(s.hook_pending, 1);
+        assert_eq!(s.hook_sent, 0, "isolated hook test must never send SMTP");
     }
 }

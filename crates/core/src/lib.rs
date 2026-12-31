@@ -28,6 +28,7 @@ pub struct Gateway {
     pub database: Arc<Database>,
     settings: RwLock<Settings>,
     outbox_ready: tokio::sync::Notify,
+    mail_settings_changed: tokio::sync::Notify,
     mail_poll_lock: tokio::sync::Mutex<()>,
     activity: Arc<tokio::sync::RwLock<()>>,
     reported: std::sync::Mutex<Option<String>>,
@@ -37,7 +38,17 @@ impl Gateway {
     pub fn open(dir: PathBuf) -> Result<Arc<Self>> {
         let cfg = Settings::read(&dir)?;
         let db = Arc::new(Database::open(&dir.join("ema.db"))?);
-        Ok(Arc::new(Self { dir, database: db, settings: RwLock::new(cfg), outbox_ready: tokio::sync::Notify::new(), mail_poll_lock: tokio::sync::Mutex::new(()), activity: Arc::new(tokio::sync::RwLock::new(())), reported: std::sync::Mutex::new(None), last_mail_poll: std::sync::Mutex::new(None) }))
+        Ok(Arc::new(Self {
+            dir,
+            database: db,
+            settings: RwLock::new(cfg),
+            outbox_ready: tokio::sync::Notify::new(),
+            mail_settings_changed: tokio::sync::Notify::new(),
+            mail_poll_lock: tokio::sync::Mutex::new(()),
+            activity: Arc::new(tokio::sync::RwLock::new(())),
+            reported: std::sync::Mutex::new(None),
+            last_mail_poll: std::sync::Mutex::new(None),
+        }))
     }
     /// Every operation that can receive, send or execute mail holds a shared guard.
     pub fn begin_activity(&self) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
@@ -52,16 +63,19 @@ impl Gateway {
     pub fn settings(&self) -> Settings {
         self.settings.read().expect("settings lock").clone()
     }
-    pub fn save(&self, new: Settings) -> Result<()> {
+    pub fn save(&self, mut new: Settings) -> Result<()> {
+        new.enabled = true;
         let mut reported=self.reported.lock().expect("device report lock");
         let old=self.settings();
         new.write(&self.dir)?;
         if old.presence_recipient!=new.presence_recipient || old.device_name!=new.device_name
-            || old.mail.address!=new.mail.address || !new.enabled {
+            || old.mail.address!=new.mail.address {
             self.database.cancel_device_reports()?;
             *reported=None;
         }
         *self.settings.write().expect("settings lock") = new;
+        self.mail_settings_changed.notify_one();
+        self.outbox_ready.notify_one();
         Ok(())
     }
     pub fn device_id(&self)->Result<String>{self.database.device_id()}
@@ -92,6 +106,8 @@ impl Gateway {
                     tracing::warn!("hook collector failed: {err:#}");
                 }
             }
+            // Reuse this tick to pick up SQLite writes by external hook processes too.
+            self.database.notify_mail_changed();
             ticks=ticks.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -99,7 +115,7 @@ impl Gateway {
     async fn mail_loop(self: Arc<Self>) {
         loop {
             let cfg = self.settings();
-            if cfg.enabled {
+            if cfg.mail_configured() && config::secret("mail").is_ok() {
                 match self.poll_once(cfg.clone()).await {
                     Ok(()) => { if let Err(error)=self.report_ready(&cfg) {
                         tracing::warn!("device report preparation failed: {error:#}");
@@ -109,7 +125,10 @@ impl Gateway {
             } else {
                 *self.reported.lock().expect("device report lock")=None;
             }
-            tokio::time::sleep(Duration::from_secs(cfg.poll_seconds.max(15))).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(cfg.poll_seconds.max(15))) => {},
+                _ = self.mail_settings_changed.notified() => {},
+            }
         }
     }
     /// Report only after the inbox can actually be polled. A hello is a timestamped
@@ -134,9 +153,6 @@ impl Gateway {
     /// Manual receipt uses exactly the same pipeline as the scheduled poll.
     pub async fn receive_mail_now(&self) -> Result<()> {
         let cfg = self.settings();
-        anyhow::ensure!(cfg.enabled, "{}", text(&cfg.language,
-            "收件已暂停，请先在设置中启用接收邮件任务。",
-            "Mail receiving is paused. Enable Receive email tasks in Settings first."));
         self.poll_once(cfg.clone()).await?;
         self.report_ready(&cfg)
     }
@@ -144,6 +160,7 @@ impl Gateway {
         let _activity = self.begin_activity()?;
         // Hold across cursor read, fetch, classification and watermark update.
         let _guard = self.mail_poll_lock.lock().await;
+        config.validate_mail()?;
         let password = config::secret("mail")?;
         let mail_config = config.mail.clone();
         let pass = password.clone();
@@ -402,7 +419,7 @@ impl Gateway {
                 if let Err(err)=result { tracing::error!("task worker terminated: {err:#}"); }
             }
             let cfg = self.settings();
-            if cfg.enabled {
+            if cfg.mail_configured() && config::secret("mail").is_ok() {
                 if let Ok(_activity)=self.begin_activity() {
                     if let Err(err)=self.queue_interrupted_receipts(&cfg) {
                         tracing::warn!("interruption receipt preparation failed: {err:#}");
@@ -411,7 +428,7 @@ impl Gateway {
                 loop {
                     let guard=match self.begin_activity() { Ok(guard)=>guard,Err(_)=>break };
                     let cfg=self.settings();
-                    if !cfg.enabled { break; }
+                    if !cfg.mail_configured() { break; }
                     let job=match self.database.claim_with_limits(&cfg.agent_concurrency) {
                         Ok(Some(job))=>job,
                         Ok(None)=>break,
@@ -537,7 +554,7 @@ impl Gateway {
     async fn outbox_loop(self: Arc<Self>) {
         loop {
             let cfg = self.settings();
-            if !cfg.mail.address.trim().is_empty() && !cfg.mail.smtp_host.trim().is_empty() {
+            if cfg.mail_configured() && config::secret("mail").is_ok() {
                 if let Err(err) = self.flush_outbox(cfg).await {
                     tracing::warn!("outbox failed: {err:#}");
                 }
@@ -550,7 +567,7 @@ impl Gateway {
     }
     async fn flush_outbox(&self, cfg: Settings) -> Result<()> {
         let _activity = self.begin_activity()?;
-        let pending = self.database.pending_outbox(cfg.enabled)?;
+        let pending = self.database.pending_outbox(true)?;
         if pending.is_empty() { return Ok(()); }
         let pass = config::secret("mail")?;
         for outgoing in pending {
@@ -1042,11 +1059,66 @@ mod mail_regression_tests {
         drop(gateway);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn automatic_mail_waits_for_configuration_and_wakes_on_save_in_isolated_process() {
+        let dir = std::env::temp_dir().join(format!("ema-auto-loop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "mail_regression_tests::automatic_mail_loop_probe", "--nocapture"])
+            .env("EMA_AUTO_LOOP_TEST_DIR", &dir).env("HOME", &dir).env("USERPROFILE", &dir)
+            .env("EMA_MAIL_PASSWORD", "fake-mail-password")
+            .output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
     #[tokio::test]
-    async fn manual_receive_does_not_bypass_pause() {
+    #[ignore = "run only by isolated parent with fake credentials and loopback IMAP"]
+    async fn automatic_mail_loop_probe() {
+        let dir = PathBuf::from(std::env::var_os("EMA_AUTO_LOOP_TEST_DIR").unwrap());
+        let gateway = Gateway::open(dir).unwrap();
+        let mut cfg = gateway.settings();
+        cfg.poll_seconds = 3600;
+        cfg.codex_command = "/nonexistent/ema-test-codex".into();
+        gateway.save(cfg.clone()).unwrap();
+        gateway.database.store_inbound("<auto-test@localhost>", "owner@example.com", None,
+            "codex", "_agent_memory", "Test", "synthetic test job", None, true,
+            "", "synthetic test job", None, "en").unwrap();
+        let mail = tokio::spawn(gateway.clone().mail_loop());
+        let jobs = tokio::spawn(gateway.clone().job_loop());
+        let outbox = tokio::spawn(gateway.clone().outbox_loop());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stats = gateway.stats().unwrap();
+        assert_eq!(stats.pending_jobs, 1, "unconfigured startup must not claim work");
+        assert_eq!(stats.running_jobs, 0);
+        assert_eq!(gateway.database.pending_outbox(true).unwrap()[0].attempts, 0);
+        assert_eq!(gateway.database.cursor("").unwrap(), (0, 0));
+        jobs.abort(); outbox.abort();
+        let _ = jobs.await; let _ = outbox.await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.mail.address = "owner@example.com".into();
+        cfg.mail.username = cfg.mail.address.clone();
+        cfg.mail.imap_host = "127.0.0.1".into();
+        cfg.mail.imap_port = listener.local_addr().unwrap().port();
+        cfg.mail.smtp_host = "smtp.invalid".into();
+        cfg.enabled = false; // Old clients cannot pause receiving when saving.
+        let update = gateway.prepare_update().unwrap();
+        gateway.save(cfg.clone()).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(100), listener.accept()).await.is_err(),
+            "saving complete settings must not bypass the updater gate");
+        drop(update);
+        gateway.save(cfg).unwrap();
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+            .expect("save must wake the poll immediately, not after the one-hour interval").unwrap();
+        drop(socket); // End the synthetic TLS attempt without any real mailbox.
+        mail.abort();
+        let _ = mail.await;
+    }
+    #[tokio::test]
+    async fn manual_receive_waits_for_mailbox_configuration() {
         let (gateway, dir) = gateway();
         let error = gateway.receive_mail_now().await.unwrap_err();
-        assert!(error.to_string().contains("paused") || error.to_string().contains("暂停"));
+        assert!(error.to_string().contains("Configure mailbox"));
         assert!(gateway.database.pending_outbox(true).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1161,7 +1233,7 @@ mod mail_regression_tests {
         let (gateway, dir) = gateway();
         let mut cfg = gateway.settings();
         cfg.workspace_write = true;
-        cfg.enabled = true;
+        cfg.enabled = false;
         cfg.mail.username = cfg.mail.address.clone();
         cfg.mail.imap_host = "imap.test".into();
         cfg.mail.smtp_host = "smtp.test".into();

@@ -37,7 +37,7 @@ const initial: Settings = {
   agent_routes: agentNames.map(agent => ({ agent, prefix: agent, enabled: true })),
   agent_concurrency: {},
   allowlist: [], task_query_admins: [], projects: [], codex_command: "codex", workspace_write: false,
-  poll_seconds: 30, progress_minutes: [5, 20, 60], enabled: false, onboarding_completed: false, device_name: "", presence_recipient: ""
+  poll_seconds: 30, progress_minutes: [5, 20, 60], enabled: true, onboarding_completed: false, device_name: "", presence_recipient: ""
 };
 const labels = {
   "zh-CN": {
@@ -52,7 +52,6 @@ const labels = {
     save: "保存设置", saving: "保存中…", saved: "设置已保存", error: "操作失败",
     missingEmail: "请填写邮箱地址和授权码。", missingSecret: "请补充邮箱凭据后登录。",
     senderHelp: "一行一个邮箱。只有这些地址发来的邮件可以创建或继续任务。",
-    enabled: "接收邮件任务", enabledHint: "先保存邮箱和允许发信的地址，再启用邮件任务。",
     prefixes: "邮件主题前缀", prefixHelp: "当前支持 Codex、Claude Code、Gemini 执行；其他 Agent 会回复不支持的原因。",
     hookNotice: "本地 Agent 报告会发送到当前邮箱，可能包含会话问题、上下文和结果。",
     testMail: "发送测试邮件", recipient: "测试收件人", sending: "正在发送…",
@@ -76,7 +75,6 @@ const labels = {
     save: "Save settings", saving: "Saving…", saved: "Settings saved", error: "Action failed",
     missingEmail: "Enter your mailbox address and app password.", missingSecret: "Enter your mailbox password to connect.",
     senderHelp: "One address per line. Only these senders can create or continue tasks.",
-    enabled: "Receive email tasks", enabledHint: "Save a mailbox and allowed senders before enabling email tasks.",
     prefixes: "Subject prefixes", prefixHelp: "Codex, Claude Code and Gemini run; other Agents receive an explanatory reply.",
     hookNotice: "Local Agent reports are emailed to this mailbox and may include questions, context and results.",
     testMail: "Send test email", recipient: "Test recipient", sending: "Sending…",
@@ -146,7 +144,7 @@ export default function App() {
     invoke<string>("get_device_id").then(setDeviceId).catch(() => setDeviceId(""));
     Promise.all([invoke<Settings>("get_settings"), invoke<boolean>("has_mail_secret")])
       .then(([value, hasSecret]) => {
-        const resolved = { ...value, agent_concurrency: value.agent_concurrency ?? {}, mail: value.mail.address || value.mail.imap_host ? value.mail : qqMail("") };
+        const resolved = { ...value, enabled: true, agent_concurrency: value.agent_concurrency ?? {}, mail: value.mail.address || value.mail.imap_host ? value.mail : qqMail("") };
         setSettings(resolved); setSavedSettings(resolved);
         setAllowlistText(resolved.allowlist.join("\n"));
         setTestRecipient(resolved.allowlist[0] ?? "");
@@ -180,18 +178,20 @@ export default function App() {
   async function save() {
     const connecting = !mailboxReady;
     if (connecting) setSettingsTab("mail");
-    if ((connecting || JSON.stringify(settings.mail) !== JSON.stringify(savedSettings.mail) || secret.trim())
-        && !(await validateConnection())) return;
+    const mailboxChanged = JSON.stringify(settings.mail) !== JSON.stringify(savedSettings.mail);
+    const needsConnectionCheck = !!secret.trim() || (!!settings.mail.address.trim() && (connecting || mailboxChanged));
+    if (needsConnectionCheck && !(await validateConnection())) return;
     setSaving(true); setNotice("");
     try {
-      const next = { ...settings, onboarding_completed: true };
+      const next = { ...settings, enabled: true, onboarding_completed: true };
       if (secret.trim()) await invoke("set_secret", { name: "mail", value: secret.trim() });
       await invoke("save_settings", { settings: next });
       const hasSecret = await invoke<boolean>("has_mail_secret");
-      setMailboxReady(!!next.mail.address.trim() && hasSecret);
+      const ready = !!next.mail.address.trim() && hasSecret;
+      setMailboxReady(ready);
       setSettings(next); setSavedSettings(next); setSecret(""); setLoadError("");
       setTestRecipient(next.allowlist[0] ?? "");
-      if (connecting && hasSecret) navigate("tasks");
+      if (connecting && ready) navigate("tasks");
       else setNotice(t.saved);
     } catch (e) { setNotice(`${t.error}: ${e}`); }
     finally { setSaving(false); }
@@ -314,9 +314,6 @@ export default function App() {
             </details>
           </>}
           {settingsTab === "agents" && <>
-            <label className="switch-line"><span>{t.enabled}</span><input type="checkbox" role="switch" checked={settings.enabled}
-              disabled={!savedSettings.allowlist.length || !mailboxReady} onChange={e => patch({ enabled: e.target.checked })}/></label>
-            <p className="field-hint">{t.enabledHint}</p>
             <div className="agent-route-table-wrap">
               <table className="agent-route-table">
                 <thead><tr><th scope="col">Agent</th><th scope="col">{language === "zh-CN" ? "前缀" : "Prefix"}</th><th scope="col">{language === "zh-CN" ? "并发" : "Concurrency"}</th></tr></thead>

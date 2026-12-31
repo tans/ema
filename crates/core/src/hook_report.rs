@@ -129,8 +129,13 @@ fn alma_context(session: &str, event: &str) -> Option<(String, String, Vec<(Stri
     let path = home()?.join(".config/alma/chat_threads.db");
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
     db.busy_timeout(std::time::Duration::from_millis(50)).ok()?;
+    alma_context_from_db(&db, session, event)
+}
+
+#[cfg(unix)]
+fn alma_context_from_db(db: &rusqlite::Connection, session: &str, event: &str) -> Option<(String, String, Vec<(String, String)>)> {
     let title = db.query_row("SELECT title FROM chat_threads WHERE id=?1", [session], |row| row.get::<_, String>(0)).unwrap_or_default();
-    // Follow the reply's own parent chain: never pick a prompt from another branch or thread.
+    // Prefer the reply's own parent chain; only an empty question permits a same-thread fallback.
     let mut stmt = db.prepare("WITH RECURSIVE chain(id,parent_id,message,depth) AS (
         SELECT id,parent_id,message,0 FROM chat_messages WHERE thread_id=?1 AND id=?2
         UNION ALL SELECT p.id,p.parent_id,p.message,chain.depth+1 FROM chat_messages p
@@ -148,6 +153,18 @@ fn alma_context(session: &str, event: &str) -> Option<(String, String, Vec<(Stri
         else if !question.is_empty() { context.push((role.to_owned(), text)); }
     }
     context.reverse();
+    if question.trim().is_empty() {
+        // Fetch only user candidates in this thread, newest first with a stable tie-break.
+        let mut stmt = db.prepare("SELECT message FROM chat_messages
+            WHERE thread_id=?1 AND json_extract(message,'$.role')='user'
+            ORDER BY timestamp DESC, id DESC").ok()?;
+        let messages = stmt.query_map([session], |row| row.get::<_, String>(0)).ok()?;
+        for message in messages.flatten() {
+            let Ok(message) = serde_json::from_str::<Value>(&message) else { continue; };
+            let text = content(&message["parts"]);
+            if !text.trim().is_empty() { question = text; break; }
+        }
+    }
     Some((title, question, context))
 }
 
@@ -158,7 +175,7 @@ pub(super) fn format(agent: &str, ev: &agent_hooks::event::NormalizedEvent, lang
     let cwd = ev.cwd.as_str();
     let project = Path::new(cwd).file_name().and_then(|name| name.to_str()).unwrap_or("");
     let mut task = ev.prompt.clone();
-    let mut history = if agent == "codex" { codex_context(&session, field(v, &["turn-id"])) } else { Vec::new() };
+    let mut history = if agent == "codex" { codex_context(&session, &ev.event_id) } else { Vec::new() };
     if agent == "claude" && task.is_empty() { task = claude_question(v, &session).unwrap_or_default(); }
     let mut title = ev.title.clone();
     if agent == "codex" && title.is_empty() { title = codex_title(&session).unwrap_or_default(); }
@@ -218,4 +235,68 @@ pub(super) fn format(agent: &str, ev: &agent_hooks::event::NormalizedEvent, lang
           (text(language,"Agent 回复","Agent response"), if answer.is_empty() { text(language,"未获取最终回复。","Final response unavailable.") } else { &answer })],
         next, &[(text(language,"Agent 会话 ID","Agent session ID"),&session)]);
     Some((session, subject, body))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE chat_threads(id TEXT PRIMARY KEY,title TEXT);
+            CREATE TABLE chat_messages(id TEXT PRIMARY KEY,thread_id TEXT,parent_id TEXT,message TEXT,timestamp TEXT);
+            INSERT INTO chat_threads VALUES('thread','Fixture');").unwrap();
+        db
+    }
+
+    fn message(db: &Connection, id: &str, thread: &str, parent: &str, role: &str, parts: Value, timestamp: &str) {
+        db.execute("INSERT INTO chat_messages VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![id, thread, parent, json!({"role":role,"parts":parts}).to_string(), timestamp]).unwrap();
+    }
+
+    #[test]
+    fn alma_parent_chain_prompt_precedes_latest_user() {
+        let db = fixture();
+        message(&db, "question", "thread", "", "user", json!([{"type":"text","text":"Matched instruction"}]), "2026-01-01T01:00:00Z");
+        message(&db, "event", "thread", "question", "assistant", json!("Reply"), "2026-01-01T02:00:00Z");
+        message(&db, "newer", "thread", "", "user", json!("Later instruction"), "2026-01-01T03:00:00Z");
+        assert_eq!(alma_context_from_db(&db, "thread", "event").unwrap().1, "Matched instruction");
+    }
+
+    #[test]
+    fn alma_orphan_falls_back_by_timestamp_then_stable_id() {
+        let db = fixture();
+        // Insert out of timestamp and ID order so neither insertion order nor ID alone chooses the latest.
+        message(&db, "b", "thread", "", "user", json!([{"type":"text","text":"Latest"}, {"type":"text","text":"instruction"}]), "2026-01-01T03:00:00Z");
+        message(&db, "z", "thread", "", "user", json!("Old instruction"), "2026-01-01T01:00:00Z");
+        message(&db, "a", "thread", "", "user", json!(["Same timestamp"]), "2026-01-01T03:00:00Z");
+        message(&db, "event", "thread", "missing-parent", "assistant", json!("Reply"), "2026-01-01T04:00:00Z");
+        assert_eq!(alma_context_from_db(&db, "thread", "event").unwrap().1, "Latest\ninstruction");
+        assert_eq!(alma_context_from_db(&db, "thread", "missing-event").unwrap().1, "Latest\ninstruction");
+    }
+
+    #[test]
+    fn alma_fallback_excludes_other_threads_even_via_parent() {
+        let db = fixture();
+        message(&db, "foreign", "other", "", "user", json!("Foreign instruction"), "2026-01-01T05:00:00Z");
+        message(&db, "event", "thread", "foreign", "assistant", json!("Reply"), "2026-01-01T04:00:00Z");
+        assert!(alma_context_from_db(&db, "thread", "event").unwrap().1.is_empty());
+        message(&db, "local", "thread", "", "user", json!(["Local instruction"]), "2026-01-01T01:00:00Z");
+        assert_eq!(alma_context_from_db(&db, "thread", "event").unwrap().1, "Local instruction");
+    }
+
+    #[test]
+    fn alma_fallback_skips_empty_users_attachments_and_assistants() {
+        let db = fixture();
+        message(&db, "local", "thread", "", "user", json!([{"type":"image","text":"Not user text"}, {"type":"text","text":"Usable instruction"}]), "2026-01-01T01:00:00Z");
+        message(&db, "blank", "thread", "", "user", json!([{"type":"text","text":" \n "}]), "2026-01-01T02:00:00Z");
+        message(&db, "empty", "thread", "", "user", json!([]), "2026-01-01T03:00:00Z");
+        message(&db, "attachment", "thread", "", "user", json!([{"type":"file","text":"Attachment name"}]), "2026-01-01T04:00:00Z");
+        message(&db, "event", "thread", "attachment", "assistant", json!("Reply"), "2026-01-01T05:00:00Z");
+        let (_, prompt, history) = alma_context_from_db(&db, "thread", "event").unwrap();
+        assert_eq!(prompt, "Usable instruction");
+        assert!(history.is_empty());
+    }
 }
