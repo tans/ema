@@ -89,9 +89,14 @@ impl Drop for Fixture {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exact_target_deduplication_and_end_race() {
-    let f = Arc::new(Fixture::create());
+    let mut fixture = Fixture::create();
+    // Ordinary reply routing probes --version before queuing. The worker is
+    // driven directly in this test, so no installed model is needed.
+    fixture.cfg.codex_command = "/usr/bin/true".into();
+    let f = Arc::new(fixture);
     let task = "<task@example.test>";
     f.insert(task, "codex", MAILBOX, "original");
     let id =
