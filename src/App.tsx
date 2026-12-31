@@ -239,7 +239,8 @@ export default function App() {
             </div>}
           </>}
           <button type="button" className="btn btn-ghost btn-square settings-button" aria-label={updateState.version ? `${t.settings} · ${updateLabel} ${updateState.version}` : t.settings} title={updateState.version ? `${updateLabel} ${updateState.version}` : t.settings} onClick={openSettings}>
-            <SettingsIcon size={19} aria-hidden="true"/>{updateState.version && <span aria-hidden="true">•</span>}
+            <SettingsIcon size={19} aria-hidden="true"/>
+            {updateState.version && <span className="settings-update-dot" aria-hidden="true"/>}
           </button>
         </div>}
     </header>

@@ -31,7 +31,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .app .btn-ghost { background: transparent; }
 .app .btn-ghost:hover:not(:disabled) { background: #f4f5f7; }
 .app .btn-square { padding: 5px; width: 28px; }
-.app .settings-button { color: var(--ema-muted); }
+.app .settings-button { position: relative; flex-shrink: 0; color: var(--ema-muted); }
+.settings-button > svg { flex-shrink: 0; }
+.settings-update-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
 .header-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
 .filter-wrap { position: relative; display: flex; }
 .app .filter-button { color: var(--ema-muted); }
@@ -117,7 +127,6 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .header-search > svg { position: absolute; left: 9px; pointer-events: none; color: var(--ema-muted); }
 .app .header-search .input { min-height: 28px; height: 28px; padding: 4px 10px 4px 30px; font-size: 12px; }
 .app .refresh-button { flex-shrink: 0; color: var(--ema-muted); }
-.app .settings-button { flex-shrink: 0; }
 
 /* Primary action buttons: brand blue + white text */
 .app .btn-primary, .app .btn.btn-primary {
